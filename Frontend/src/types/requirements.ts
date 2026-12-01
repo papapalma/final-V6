@@ -4,6 +4,8 @@
  * Defines data structures for requirement definitions and submissions
  */
 
+import type { RequirementOcrAnalysis } from './advisory';
+
 /**
  * Requirement submission status enum
  */
@@ -45,6 +47,9 @@ export interface RequirementSubmission {
   
   /** Reason for rejection (if status is 'rejected') */
   rejectionReason?: string;
+
+  /** Optional advisory offline OCR analysis metadata */
+  ocrAnalysis?: RequirementOcrAnalysis | null;
   
   /** When the record was created (ISO 8601 timestamp) */
   createdAt: string;

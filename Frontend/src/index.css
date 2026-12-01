@@ -650,6 +650,35 @@
   will-change: transform;
 }
 
+@keyframes req-badge-settle {
+  from {
+    opacity: 0.7;
+    transform: scale(0.95);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes req-badge-settle-reduced {
+  from {
+    opacity: 0.7;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.req-badge-pending {
+  opacity: 0.6;
+  transition: opacity var(--duration-fast) var(--ease-out);
+}
+
+.req-badge-settle {
+  animation: req-badge-settle 180ms var(--ease-out);
+}
+
 /* Account soft-delete row exit & irreversible purge hold-to-confirm */
 .account-row-exiting {
   opacity: 0;
@@ -792,6 +821,71 @@
 }
 
 /* ==========================================================================
+   Auth Modal & Mobile OTP Micro-Motion (Emil Kowalski Gate, transform/opacity)
+   ========================================================================== */
+@keyframes otp-slot-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.92);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes otp-shake {
+  0%, 100% {
+    transform: translateX(0);
+  }
+  25% {
+    transform: translateX(-4px);
+  }
+  50% {
+    transform: translateX(4px);
+  }
+  75% {
+    transform: translateX(-2px);
+  }
+}
+
+@keyframes otp-caret-blink {
+  0%, 49% {
+    opacity: 1;
+  }
+  50%, 100% {
+    opacity: 0;
+  }
+}
+
+@keyframes auth-step-enter {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.otp-slot-pop {
+  animation: otp-slot-pop 140ms var(--ease-out);
+}
+
+.otp-shake {
+  animation: otp-shake 220ms var(--ease-out);
+}
+
+.otp-caret-blink {
+  animation: otp-caret-blink 1s step-end infinite;
+}
+
+.auth-step-enter {
+  animation: auth-step-enter 180ms var(--ease-out);
+}
+
+/* ==========================================================================
    Reduced Motion Accessibility
    ========================================================================== */
 @media (prefers-reduced-motion: reduce) {
@@ -856,6 +950,15 @@
     transition-duration: 0.01ms !important;
   }
 
+  .req-badge-pending {
+    transition: opacity 140ms ease !important;
+  }
+
+  .req-badge-settle {
+    animation: req-badge-settle-reduced 140ms ease !important;
+    transform: none !important;
+  }
+
   .account-row-exiting {
     transform: none !important;
     transition: opacity 120ms ease !important;
@@ -891,5 +994,17 @@
   .landing-glass-card-interactive {
     transform: none !important;
     transition: border-color 140ms ease, opacity 140ms ease !important;
+  }
+
+  .otp-slot-pop,
+  .otp-shake,
+  .otp-caret-blink {
+    animation: none !important;
+    transform: none !important;
+  }
+
+  .auth-step-enter {
+    animation: att-scrim-in 140ms ease !important;
+    transform: none !important;
   }
 }

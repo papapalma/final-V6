@@ -25,6 +25,7 @@ import { withErrorHandler } from '@/middleware/errorHandler';
 import { handleOptionsRequest } from '@/middleware/cors';
 import { paginatedResponse, notFoundResponse, forbiddenResponse, errorResponse } from '@/utils/responses';
 import { supabaseAdmin } from '@/lib/supabase-admin';
+import type { RequirementOcrAnalysis } from '@/types/advisory';
 
 const VALID_STATUSES = ['pending', 'submitted', 'verified', 'rejected', 'waived'] as const;
 type SubmissionStatus = (typeof VALID_STATUSES)[number];
@@ -68,6 +69,7 @@ interface SubmissionRecord {
   verified_at: string | null;
   verified_by: string | null;
   rejection_reason: string | null;
+  ocr_analysis?: RequirementOcrAnalysis | null;
   created_at: string;
   updated_at: string;
 }
@@ -96,7 +98,7 @@ export const GET = withErrorHandler(async (
   // 3. Verify requirement exists and belongs to current tenant
   const { data: requirement, error: reqError } = await supabaseAdmin
     .from('requirement_definitions')
-    .select('id, tenant_id')
+    .select('id, tenant_id, requirement_type')
     .eq('id', id)
     .eq('tenant_id', tenantId)
     .is('deleted_at', null)
@@ -270,6 +272,39 @@ export const GET = withErrorHandler(async (
   const startIndex = (queryParams.page - 1) * queryParams.limit;
   const endIndex = startIndex + queryParams.limit;
   const paginatedData = sortedData.slice(startIndex, endIndex);
+
+  // 9b. Enrich current page with advisory OCR metadata from training_requirement_files (non-fatal)
+  if (paginatedData.length > 0 && requirement.requirement_type) {
+    try {
+      const traineeIds = Array.from(
+        new Set(paginatedData.map((r) => r.trainee_id).filter(Boolean))
+      );
+      if (traineeIds.length > 0) {
+        const { data: ocrRows, error: ocrErr } = await supabaseAdmin
+          .from('training_requirement_files')
+          .select('trainee_id, ocr_analysis')
+          .eq('tenant_id', tenantId)
+          .eq('requirement_type', requirement.requirement_type)
+          .in('trainee_id', traineeIds)
+          .is('deleted_at', null);
+
+        if (!ocrErr && ocrRows) {
+          const ocrByTrainee = new Map<string, RequirementOcrAnalysis | null>();
+          for (const row of ocrRows as any[]) {
+            if (row?.trainee_id && row?.ocr_analysis) {
+              ocrByTrainee.set(row.trainee_id, row.ocr_analysis as RequirementOcrAnalysis);
+            }
+          }
+          for (const item of paginatedData) {
+            const analysis = ocrByTrainee.get(item.trainee_id);
+            if (analysis) item.ocr_analysis = analysis;
+          }
+        }
+      }
+    } catch {
+      // Non-fatal: omit ocr_analysis if migration 018 has not been applied yet
+    }
+  }
 
   // 10. Return paginated response
   return paginatedResponse(

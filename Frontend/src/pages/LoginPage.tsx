@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import { useAuth, TenantSelectionRequired } from '../contexts/AuthContext';
 import { BrandLogo } from '../components/BrandLogo';
@@ -12,9 +12,10 @@ import { logger } from '../utils/logger';
 
 export default function LoginPage() {
   const navigate = useNavigate();
-  const { login, selectTenant, isAuthenticated, user, getPostAuthRedirectPath } = useAuth();
+  const { login, selectTenant, isAuthenticated, user, getPostAuthRedirectPath, getLastLoginError } = useAuth();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const passwordInputRef = useRef<HTMLInputElement>(null);
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [isProcessingAuth, setIsProcessingAuth] = useState(false);
@@ -57,7 +58,7 @@ export default function LoginPage() {
         setIsProcessingAuth(true);
         // Note: The useEffect will handle the post-auth routing when isProcessingAuth changes
       } else if (result === false) {
-        toast.error('Invalid email or password');
+        toast.error(getLastLoginError?.() || 'Invalid email or password');
       } else {
         // Multi-tenant selection required
         setTenantSelection(result as TenantSelectionRequired);
@@ -239,34 +240,64 @@ export default function LoginPage() {
               <CardContent>
                 <form onSubmit={handleSubmit} className="space-y-4">
                   <div className="space-y-2">
-                    <Label htmlFor="email">Email Address</Label>
+                    <Label htmlFor="page-login-email">Email Address</Label>
                     <Input
-                      id="email"
+                      id="page-login-email"
+                      name="email"
                       type="email"
+                      dir="ltr"
+                      autoComplete="email"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
                       placeholder="your.email@example.com"
                       value={email}
                       onChange={(e) => setEmail(e.target.value)}
                       required
-                      className="bg-input-background"
+                      className="bg-input-background text-base md:text-sm"
                     />
                   </div>
 
                   <div className="space-y-2">
-                    <Label htmlFor="password">Password</Label>
+                    <Label htmlFor="page-login-password">Password</Label>
                     <div className="relative">
                       <Input
-                        id="password"
+                        ref={passwordInputRef}
+                        id="page-login-password"
+                        name="password"
                         type={showPassword ? 'text' : 'password'}
+                        dir="ltr"
+                        autoComplete="current-password"
+                        autoCorrect="off"
+                        autoCapitalize="none"
+                        spellCheck={false}
                         placeholder="••••••••"
                         value={password}
                         onChange={(e) => setPassword(e.target.value)}
                         required
-                        className="bg-input-background pr-10"
+                        className="bg-input-background pr-10 text-base md:text-sm"
                       />
                       <button
                         type="button"
-                        onClick={() => setShowPassword(!showPassword)}
-                        className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                        onPointerDown={(e) => e.preventDefault()}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => {
+                          const el = passwordInputRef.current;
+                          const pos = el?.selectionStart ?? null;
+                          setShowPassword((prev) => !prev);
+                          if (el && document.activeElement === el) {
+                            requestAnimationFrame(() => {
+                              const p = pos ?? el.value.length;
+                              try {
+                                el.setSelectionRange(p, p);
+                              } catch {
+                                // ignore
+                              }
+                            });
+                          }
+                        }}
+                        aria-label={showPassword ? 'Hide password' : 'Show password'}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 inline-flex size-8 items-center justify-center rounded-md text-muted-foreground hover:text-foreground transition-transform duration-100 active:scale-90"
                       >
                         {showPassword ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
                       </button>

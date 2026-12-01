@@ -567,6 +567,7 @@ You'll need:
 - Camera on phone or computer
 - Internet connection
 - Takes about 2 minutes per session
+- **Advisory Face Check (when enabled by your center):** While framing your selfie, blink naturally or gently turn your head. Face matching runs **100% locally on your device** against your approved profile photo and never stores facial biometric templates (RA 10173 compliant). Even under dim lighting, the check is advisory-only and will never block you from submitting attendance.
 
 ---
 

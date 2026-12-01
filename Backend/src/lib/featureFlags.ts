@@ -30,6 +30,8 @@ export const FeatureKey = {
   WHATSAPP_NOTIFICATIONS:    'whatsapp_notifications',
   EMAIL_NOTIFICATIONS:       'email_notifications',
   SOCIAL_PROGRAM_SHARING:    'social_program_sharing',
+  CV_FACE_VERIFICATION:      'cv_face_verification',
+  OCR_DOCUMENT_SCREENING:    'ocr_document_screening',
 } as const;
 
 export type FeatureKeyType = typeof FeatureKey[keyof typeof FeatureKey];

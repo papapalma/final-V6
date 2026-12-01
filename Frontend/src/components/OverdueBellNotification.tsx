@@ -7,6 +7,7 @@ import NotificationsModal from './NotificationsModal';
 import { showLocalAttendanceReminder } from '../utils/pushSubscription';
 import logger from '../utils/logger';
 import { useAuth } from '../contexts/AuthContext';
+import { useReviewAlerts } from '../contexts/ReviewAlertsContext';
 
 export const ATTENDANCE_UPDATED_EVENT = 'bmdc-attendance-updated';
 
@@ -41,6 +42,7 @@ function writeSeenIds(storageKey: string, ids: Set<string>): void {
 
 export default function OverdueBellNotification() {
   const { user, isAuthenticated, isAuthReady } = useAuth();
+  const { streamNonce } = useReviewAlerts();
   const [notifications, setNotifications] = useState<InAppNotification[]>([]);
   const [seenIds, setSeenIds] = useState<Set<string>>(() => new Set());
   const [sessionUnreadIds, setSessionUnreadIds] = useState<ReadonlySet<string>>(() => new Set());
@@ -113,6 +115,13 @@ export default function OverdueBellNotification() {
       window.clearInterval(interval);
     };
   }, [shouldShow, isAuthReady, fetchNotifications, user?.role]);
+
+  // Refresh Bell immediately when SSE delivers or resolves a CV/OCR review alert
+  useEffect(() => {
+    if (streamNonce > 0 && isAuthReady && shouldShow) {
+      void fetchNotifications();
+    }
+  }, [streamNonce, isAuthReady, shouldShow, fetchNotifications]);
 
   const unreadIds = useMemo(() => {
     const next = new Set<string>();

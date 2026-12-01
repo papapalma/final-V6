@@ -6,6 +6,7 @@ import { BrandingProvider } from './contexts/BrandingContext';
 import { ThemeProvider } from './contexts/ThemeContext';
 import { ProgramsProvider } from './contexts/ProgramsContext';
 import { MessengerProvider } from './contexts/MessengerContext';
+import { ReviewAlertsProvider } from './contexts/ReviewAlertsContext';
 import { Toaster } from './components/ui/sonner';
 import ProtectedRoute from './components/ProtectedRoute';
 import { useEffect } from 'react';
@@ -173,6 +174,7 @@ export default function App() {
               <ProgramsProvider>
               <MessengerProvider>
                 <BrowserRouter>
+                <ReviewAlertsProvider>
                 <AppRoutes />
                 <OfflineIndicator />
                 <PWAInstallPrompt />
@@ -239,6 +241,7 @@ export default function App() {
                 </Routes>
                 </RouteErrorBoundary>
                 <Toaster />
+                </ReviewAlertsProvider>
               </BrowserRouter>
             </MessengerProvider>
           </ProgramsProvider>

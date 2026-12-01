@@ -1,8 +1,16 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { toast } from 'sonner';
 import AttendanceSubmitFlow from './AttendanceSubmitFlow';
 import AttendanceDetailModal from './AttendanceDetailModal';
 import type { AttendanceWindowStatus } from '../../services/attendanceService';
+
+vi.mock('sonner', () => ({
+  toast: {
+    error: vi.fn(),
+    success: vi.fn(),
+  },
+}));
 
 const mockSubmitAttendance = vi.fn();
 
@@ -261,6 +269,66 @@ describe('AttendanceSubmitFlow — GPS pre-warm, 5000m cap, fallback & required 
     await waitFor(() => {
       expect(screen.getByTestId('gps-status')).toHaveTextContent('ready');
       expect(screen.getByRole('button', { name: 'Use Photo' })).not.toBeDisabled();
+    });
+  });
+
+  it('guards against rapid double-click submissions and surfaces backend error messages', async () => {
+    const watchPosition = vi.fn((success: PositionCallback) => {
+      success({
+        coords: {
+          latitude: 12.7481,
+          longitude: 121.4868,
+          accuracy: 20,
+          altitude: null,
+          altitudeAccuracy: null,
+          heading: null,
+          speed: null,
+          toJSON: () => ({}),
+        },
+        timestamp: Date.now(),
+        toJSON: () => ({}),
+      } as GeolocationPosition);
+      return 4;
+    });
+
+    Object.defineProperty(navigator, 'geolocation', {
+      configurable: true,
+      value: {
+        watchPosition,
+        clearWatch: vi.fn(),
+        getCurrentPosition: vi.fn(),
+      },
+    });
+
+    let rejectSubmit!: (err: unknown) => void;
+    mockSubmitAttendance.mockImplementationOnce(
+      () => new Promise((_resolve, reject) => { rejectSubmit = reject; })
+    );
+
+    render(
+      <AttendanceSubmitFlow windowStatus={OPEN_WINDOW} onComplete={vi.fn()}>
+        {(trigger) => <button onClick={trigger}>Punch In</button>}
+      </AttendanceSubmitFlow>
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Punch In' }));
+    await waitFor(() => expect(screen.getByTestId('gps-status')).toHaveTextContent('ready'));
+
+    const usePhotoBtn = screen.getByRole('button', { name: 'Use Photo' });
+    fireEvent.click(usePhotoBtn);
+    fireEvent.click(usePhotoBtn);
+
+    await waitFor(() => {
+      expect(mockSubmitAttendance).toHaveBeenCalledTimes(1);
+    });
+
+    rejectSubmit({
+      message: 'Request failed with status code 429',
+      response: { data: { error: 'Too many requests. Please try again later.' } },
+    });
+
+    await waitFor(() => {
+      expect(toast.error).toHaveBeenCalledWith('Too many requests. Please try again later.');
     });
   });
 });

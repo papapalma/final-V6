@@ -224,10 +224,10 @@ SYS_MAIN --> ENT_MAIL : Outbound Notification Emails
 Diagram 0 decomposes Process 0 into six discrete functional processes, six persistent data stores, and six external entities. All data flows balance with the Level 0 Context Diagram.
 
 The six processes are:
-1. `1 Register User & Trainee`
+1. `1 Register User & Trainee (with Offline OCR Pre-Screening)`
 2. `2 Authenticate & Authorize User`
 3. `3 Manage Programs & Enrollments`
-4. `4 Track Attendance & Geofencing`
+4. `4 Track Attendance, Geofencing & Advisory Face CV`
 5. `5 Manage Equipment & Borrowing Slips`
 6. `6 Issue & Verify Certificates`
 
@@ -277,10 +277,10 @@ flowchart TD
     P5((5 Manage Equipment & Borrowing Slips))
     P6((6 Issue & Verify Certificates))
 
-    %% --- Process 1: Register User & Trainee ---
-    ENT_TRAINEE -->|Registration Application| P1
+    %% --- Process 1: Register User & Trainee (with Offline OCR Pre-Screening) ---
+    ENT_TRAINEE -->|Registration Application & Requirement Scans| P1
     ENT_ADMIN -->|Approval Decision & Remarks| P1
-    P1 -->|Pending Applicant Summary| ENT_ADMIN
+    P1 -->|Pending Applicant & OCR Advisory Summary| ENT_ADMIN
     P1 -->|Registration Acknowledgment| ENT_TRAINEE
     P1 -->|Login Credentials Notification| ENT_MAIL
     P1 -->|New User & Trainee Records| DS_USERS
@@ -309,12 +309,12 @@ flowchart TD
     P3 -->|Program Assignment Summary| ENT_ADMIN
     P3 -->|Enrolled Program Details| ENT_TRAINEE
 
-    %% --- Process 4: Track Attendance & Geofencing ---
-    ENT_TRAINEE -->|Selfie Photo & GPS Coordinates| P4
+    %% --- Process 4: Track Attendance, Geofencing & Advisory Face CV ---
+    ENT_TRAINEE -->|Selfie Photo, GPS & Advisory CV Score| P4
     ENT_COORD -->|Attendance Audit Decision| P4
     DS_PROGS -->|Geofence Center & Time Windows| P4
-    DS_USERS -->|Enrolled Trainee Identity| P4
-    P4 -->|Validated Attendance Record| DS_ATT
+    DS_USERS -->|Enrolled Trainee Identity & Profile Photo| P4
+    P4 -->|Validated Attendance & CV Advisory Record| DS_ATT
     DS_ATT -->|Attendance History & Percentage| P4
     P4 -->|Daily Attendance Status| ENT_TRAINEE
     P4 -->|Attendance Exception Summary| ENT_COORD

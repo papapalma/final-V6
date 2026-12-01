@@ -141,7 +141,7 @@ Follow these procedure steps to execute the binary-decision activity workflow:
 ### Phase 5: Staff Training Coordinator Operational Branch
 35. Open the Coordinator Workspace.
 36. Configure session time windows and non-attendance dates.
-37. Audit daily attendance submissions by inspecting selfie photographs and GPS coordinates.
+37. Audit daily attendance submissions by inspecting selfie photographs, advisory Computer Vision face/liveness badges (`Verified` / `Review` / `Flagged`), and GPS coordinates.
 38. Evaluate `Is Photo and Location Valid?`.
 39. If valid, select `[Yes]` and confirm the attendance entry.
 40. If invalid, select `[No]` and record an attendance exception record.
@@ -169,7 +169,7 @@ Follow these procedure steps to execute the binary-decision activity workflow:
 58. Enter concurrent training operations via the parallel fork bar (`FORK_TRAINEE`).
 59. If marking daily attendance (Branch A), evaluate `Is Session Window Open?`.
 60. If the session window is closed, select `[No]`, flag a schedule closed error, and terminate.
-61. If the session window is open, select `[Yes]`, capture a selfie photograph, and get device GPS coordinates.
+61. If the session window is open, select `[Yes]`, capture a selfie photograph with optional passive on-device face/liveness verification (zero biometric vectors persisted), and get device GPS coordinates.
 62. Evaluate `Inside 500m Geofence Radius?`.
 63. If outside the geofence radius, select `[No]`, prompt device repositioning, and retry capture.
 64. If inside the geofence radius, select `[Yes]`, encrypt the photograph, and submit attendance.

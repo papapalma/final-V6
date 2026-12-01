@@ -10,6 +10,7 @@
  */
 import { NextRequest, NextResponse } from 'next/server';
 import { attendanceService } from '@/services/attendanceService';
+import { resolveCvReviewAlert } from '@/services/reviewAlertService';
 import { requireTenantContext } from '@/middleware/tenantContext';
 import { successResponse, errorResponse, forbiddenResponse } from '@/utils/responses';
 import { withErrorHandler } from '@/middleware/errorHandler';
@@ -218,6 +219,26 @@ const validatedData = markAttendanceSchema.parse(body);
     scanned_by: userId,
     tenant_id: tenantId,
   });
+
+  // Auto-resolve any unreviewed CV advisory alert when staff saves an authoritative manual status
+  try {
+    const cvResolution = await resolveCvReviewAlert({
+      tenantId,
+      attendanceId: attendance.id,
+      reviewerId: userId,
+      action: 'override',
+      notes: validatedData.notes,
+    });
+    if (cvResolution.resolved && cvResolution.staffReview && attendance.cv_verification) {
+      attendance.cv_verification = {
+        ...attendance.cv_verification,
+        staff_review: cvResolution.staffReview,
+      };
+    }
+  } catch {
+    // Non-blocking: manual attendance save must never fail due to advisory metadata
+  }
+
   await activityLogService.logAction(
     userId,
     'mark_attendance',

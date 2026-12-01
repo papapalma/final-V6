@@ -335,7 +335,7 @@ export function RequirementDefinitionForm({
           <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-6">
             {/* Display error if submission failed */}
             {(isCreateError || isUpdateError) && (
-              <Alert variant="destructive">
+              <Alert variant="destructive" className="settings-disclosure-in">
                 <AlertCircle className="h-4 w-4" />
                 <AlertDescription>
                   {isEditMode

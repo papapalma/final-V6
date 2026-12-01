@@ -19,6 +19,20 @@
 
 import { checkRateLimit, getRateLimitKey, RateLimitOptions } from '@/utils/rateLimit';
 
+const originalDisableRateLimit = process.env.DISABLE_RATE_LIMIT;
+
+beforeAll(() => {
+  process.env.DISABLE_RATE_LIMIT = 'false';
+});
+
+afterAll(() => {
+  if (originalDisableRateLimit === undefined) {
+    delete process.env.DISABLE_RATE_LIMIT;
+  } else {
+    process.env.DISABLE_RATE_LIMIT = originalDisableRateLimit;
+  }
+});
+
 // ============================================================================
 // Test Helpers
 // ============================================================================

@@ -244,6 +244,9 @@ export function useRequirementSubmissions(
           ...(item.verified_at ? { verifiedAt: item.verified_at } : {}),
           ...(item.verified_by ? { verifiedBy: item.verified_by } : {}),
           ...(item.rejection_reason ? { rejectionReason: item.rejection_reason } : {}),
+          ...(item.ocr_analysis || item.ocrAnalysis
+            ? { ocrAnalysis: item.ocr_analysis ?? item.ocrAnalysis }
+            : {}),
           createdAt: item.created_at ?? item.createdAt ?? '',
           updatedAt: item.updated_at ?? item.updatedAt ?? item.created_at ?? '',
         };

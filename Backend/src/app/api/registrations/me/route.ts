@@ -62,7 +62,7 @@ const userEmail = authResult.user.email;
       registration_reviewed_at,
       created_at,
       updated_at,
-      enrollments(id, program_id, status, programs(id, name, description, start_date, end_date, status))
+      enrollments(id, program_id, status, enrollment_date, created_at, updated_at, programs(id, name, description, start_date, end_date, status))
     `)
     .eq('email', userEmail.toLowerCase())
     .in('registration_status', ['pending', 'approved', 'rejected', 'completed'])

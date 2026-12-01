@@ -125,9 +125,9 @@ export default function QuickActionsCard({
 
   return (
     <Card>
-      <CardHeader className="flex flex-row items-start justify-between gap-4">
+      <CardHeader className="flex flex-wrap sm:flex-nowrap items-start justify-between gap-3">
         <div>
-          <CardTitle className="text-2xl font-bold">Quick Access</CardTitle>
+          <CardTitle className="text-xl sm:text-2xl font-bold leading-tight">Quick Access</CardTitle>
           <CardDescription>Jump to your most-used sections</CardDescription>
         </div>
         {!attendancePinned && (
@@ -136,7 +136,7 @@ export default function QuickActionsCard({
             variant="outline"
             size="sm"
             onClick={handlePinAttendance}
-            className="shrink-0 gap-1.5 py-2 px-3.5 text-xs"
+            className="shrink-0 gap-1.5 py-2 px-3.5 text-xs transition-[background-color,transform] duration-150 ease-out active:scale-[0.97] motion-reduce:active:scale-100"
           >
             <Pin className="size-3.5" />
             Pin Attendance
@@ -144,7 +144,7 @@ export default function QuickActionsCard({
         )}
       </CardHeader>
       <CardContent>
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-2 sm:gap-3">
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
           {quickActions.map((action) => {
             const showAttendanceDot = action.id === 'attendance' && attendanceNeedsAction;
             const actionAriaLabel = showAttendanceDot
@@ -153,8 +153,12 @@ export default function QuickActionsCard({
 
             return (
               <div key={action.href} className="relative group">
-                <Link to={action.href} aria-label={actionAriaLabel} className="block">
-                  <div className="flex flex-col items-center gap-2 sm:gap-3 p-3 sm:p-4 rounded-lg border border-gray-200 dark:border-gray-800 hover:bg-gray-50 dark:hover:bg-gray-900 transition-colors">
+                <Link
+                  to={action.href}
+                  aria-label={actionAriaLabel}
+                  className="block rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  <div className="flex min-h-24 flex-col items-center justify-center gap-2 sm:gap-3 p-4 rounded-xl border border-border bg-card hover:bg-muted/60 transition-[background-color,border-color,transform] duration-150 ease-out active:scale-[0.97] motion-reduce:active:scale-100">
                     <div className="relative inline-flex shrink-0 p-2 rounded-lg bg-primary/10">
                       {React.cloneElement(action.icon as React.ReactElement<any>, {
                         className: 'h-5 w-5 text-primary',
@@ -173,7 +177,7 @@ export default function QuickActionsCard({
                         />
                       )}
                     </div>
-                    <span className="text-xs sm:text-sm font-semibold text-center">{action.label}</span>
+                    <span className="text-xs sm:text-sm font-semibold text-center text-foreground">{action.label}</span>
                   </div>
                 </Link>
                 {action.id === 'attendance' && (
@@ -182,7 +186,7 @@ export default function QuickActionsCard({
                     onClick={handleUnpinAttendance}
                     aria-label="Unpin attendance from dashboard"
                     title="Unpin attendance"
-                    className="absolute top-2 right-2 flex size-7 items-center justify-center rounded-md text-muted-foreground opacity-80 hover:bg-muted hover:text-foreground hover:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring transition-colors"
+                    className="absolute top-1.5 right-1.5 flex size-8 items-center justify-center rounded-lg text-muted-foreground opacity-80 hover:bg-muted hover:text-foreground hover:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring transition-[background-color,color,transform] duration-150 ease-out active:scale-[0.95] motion-reduce:active:scale-100"
                   >
                     <PinOff className="size-3.5" />
                   </button>

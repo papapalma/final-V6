@@ -89,7 +89,7 @@ export default function TraineeStatusTable({
   // Handle sorting with memoized callback
   const handleSort = useCallback((column: TraineeStatusSort['column']) => {
     let newDirection: 'asc' | 'desc' = 'asc';
-    
+
     // If clicking the same column, toggle direction or reset
     if (localSort.column === column) {
       if (localSort.direction === 'asc') {
@@ -111,7 +111,7 @@ export default function TraineeStatusTable({
   // Render sort indicator with memoization
   const renderSortIndicator = useCallback((column: TraineeStatusSort['column']) => {
     if (localSort.column !== column) return null;
-    
+
     return localSort.direction === 'asc' ? (
       <ChevronUp className="w-4 h-4 inline ml-1" />
     ) : (
@@ -431,17 +431,16 @@ export default function TraineeStatusTable({
               {records.map((record, rowIndex) => (
                 <TableRow
                   key={record.id}
-                  className={`hover:bg-muted/50 transition-colors ${
-                    focusedRowIndex === rowIndex ? 'ring-2 ring-blue-500 ring-inset' : ''
-                  }`}
+                  className={`hover:bg-muted/50 transition-colors ${focusedRowIndex === rowIndex ? 'ring-2 ring-blue-500 ring-inset' : ''
+                    }`}
                   style={{
                     backgroundColor:
                       record.employmentStatus === 'employed' ||
-                      record.employmentStatus === 'self_employed'
+                        record.employmentStatus === 'self_employed'
                         ? 'rgba(34, 197, 94, 0.05)'
                         : record.employmentStatus === 'unemployed'
-                        ? 'rgba(107, 114, 128, 0.05)'
-                        : undefined,
+                          ? 'rgba(107, 114, 128, 0.05)'
+                          : undefined,
                   }}
                   tabIndex={focusedRowIndex === rowIndex ? 0 : -1}
                   onKeyDown={(e) => handleRowKeyDown(e, record.id, rowIndex)}
@@ -531,14 +530,14 @@ export default function TraineeStatusTable({
         </div>
 
         {/* Pagination Controls */}
-        <div className="flex flex-col md:flex-row items-center justify-between gap-4 pt-4 border-t" role="navigation" aria-label="Table pagination">
-          <div className="text-sm text-muted-foreground">
+        <div className="flex flex-col gap-3 border-t pt-4 md:flex-row md:items-center md:justify-between" role="navigation" aria-label="Table pagination">
+          <div className="text-center text-xs text-muted-foreground md:text-left md:whitespace-nowrap">
             <span aria-live="polite" aria-atomic="true">
               Showing {paginationData.startIndex}–{paginationData.endIndex} of {pagination.total} records
             </span>
           </div>
 
-          <div className="flex items-center gap-4">
+          <div className="flex flex-wrap items-center justify-center gap-4 md:justify-end">
             {/* Limit Selector */}
             <div className="flex items-center gap-2">
               <label htmlFor="records-per-page" className="text-xs font-medium">Records per page:</label>
@@ -558,8 +557,8 @@ export default function TraineeStatusTable({
             </div>
 
             {/* Pagination */}
-            <Pagination aria-label="Table page navigation">
-              <PaginationContent>
+            <Pagination aria-label="Table page navigation" className="w-full sm:w-auto">
+              <PaginationContent className="sm:justify-end">
                 <PaginationItem>
                   <PaginationPrevious
                     onClick={() => {
@@ -578,68 +577,68 @@ export default function TraineeStatusTable({
                 {/* Page numbers */}
                 {paginationData.totalPages <= 5
                   ? // Show all pages if 5 or fewer
-                    Array.from({ length: paginationData.totalPages }, (_, i) => (
-                      <PaginationItem key={i + 1}>
-                        <PaginationLink
-                          onClick={() => onPageChange?.(i + 1)}
-                          isActive={pagination.page === i + 1}
-                          className="cursor-pointer"
-                        >
-                          {i + 1}
-                        </PaginationLink>
-                      </PaginationItem>
-                    ))
+                  Array.from({ length: paginationData.totalPages }, (_, i) => (
+                    <PaginationItem key={i + 1}>
+                      <PaginationLink
+                        onClick={() => onPageChange?.(i + 1)}
+                        isActive={pagination.page === i + 1}
+                        className="cursor-pointer"
+                      >
+                        {i + 1}
+                      </PaginationLink>
+                    </PaginationItem>
+                  ))
                   : // Show truncated page numbers if more than 5
-                    [
-                      <PaginationItem key={1}>
-                        <PaginationLink
-                          onClick={() => onPageChange?.(1)}
-                          isActive={pagination.page === 1}
-                          className="cursor-pointer"
-                        >
-                          1
-                        </PaginationLink>
-                      </PaginationItem>,
-                      pagination.page > 3 && (
-                        <PaginationItem key="ellipsis-start">
-                          <PaginationEllipsis />
-                        </PaginationItem>
-                      ),
-                      ...Array.from(
-                        {
-                          length: Math.min(3, Math.max(1, paginationData.totalPages - 2)),
-                        },
-                        (_, i) => {
-                          const pageNum = Math.max(2, pagination.page - 1) + i;
-                          if (pageNum >= paginationData.totalPages) return null;
-                          return (
-                            <PaginationItem key={pageNum}>
-                              <PaginationLink
-                                onClick={() => onPageChange?.(pageNum)}
-                                isActive={pagination.page === pageNum}
-                                className="cursor-pointer"
-                              >
-                                {pageNum}
-                              </PaginationLink>
-                            </PaginationItem>
-                          );
-                        }
-                      ).filter(Boolean),
-                      pagination.page < paginationData.totalPages - 2 && (
-                        <PaginationItem key="ellipsis-end">
-                          <PaginationEllipsis />
-                        </PaginationItem>
-                      ),
-                      <PaginationItem key={paginationData.totalPages}>
-                        <PaginationLink
-                          onClick={() => onPageChange?.(paginationData.totalPages)}
-                          isActive={pagination.page === paginationData.totalPages}
-                          className="cursor-pointer"
-                        >
-                          {paginationData.totalPages}
-                        </PaginationLink>
-                      </PaginationItem>,
-                    ]}
+                  [
+                    <PaginationItem key={1}>
+                      <PaginationLink
+                        onClick={() => onPageChange?.(1)}
+                        isActive={pagination.page === 1}
+                        className="cursor-pointer"
+                      >
+                        1
+                      </PaginationLink>
+                    </PaginationItem>,
+                    pagination.page > 3 && (
+                      <PaginationItem key="ellipsis-start">
+                        <PaginationEllipsis />
+                      </PaginationItem>
+                    ),
+                    ...Array.from(
+                      {
+                        length: Math.min(3, Math.max(1, paginationData.totalPages - 2)),
+                      },
+                      (_, i) => {
+                        const pageNum = Math.max(2, pagination.page - 1) + i;
+                        if (pageNum >= paginationData.totalPages) return null;
+                        return (
+                          <PaginationItem key={pageNum}>
+                            <PaginationLink
+                              onClick={() => onPageChange?.(pageNum)}
+                              isActive={pagination.page === pageNum}
+                              className="cursor-pointer"
+                            >
+                              {pageNum}
+                            </PaginationLink>
+                          </PaginationItem>
+                        );
+                      }
+                    ).filter(Boolean),
+                    pagination.page < paginationData.totalPages - 2 && (
+                      <PaginationItem key="ellipsis-end">
+                        <PaginationEllipsis />
+                      </PaginationItem>
+                    ),
+                    <PaginationItem key={paginationData.totalPages}>
+                      <PaginationLink
+                        onClick={() => onPageChange?.(paginationData.totalPages)}
+                        isActive={pagination.page === paginationData.totalPages}
+                        className="cursor-pointer"
+                      >
+                        {paginationData.totalPages}
+                      </PaginationLink>
+                    </PaginationItem>,
+                  ]}
 
                 <PaginationItem>
                   <PaginationNext

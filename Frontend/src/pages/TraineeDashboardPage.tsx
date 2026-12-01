@@ -376,39 +376,51 @@ export default function TraineeDashboardPage() {
     );
   }
 
+  const traineeInitials =
+    `${traineeProfile?.first_name?.[0] ?? ''}${traineeProfile?.last_name?.[0] ?? ''}`.toUpperCase() ||
+    'T';
+
   return (
     <DashboardLayout title="Dashboard">
-      <main className="w-full overflow-x-hidden">
+      <div className="w-full min-w-0 pb-16 sm:pb-6">
         <div className="space-y-4 sm:space-y-6">
-          {/* HEADER - Simple and Clean */}
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-4">
-              <Avatar className="h-16 w-16 border-2 border-gray-200 dark:border-gray-700">
-                <AvatarImage src={traineeProfile?.photo_path ? getFileUrl(traineeProfile.photo_path) : ''} />
-                <AvatarFallback className="bg-blue-500 text-white font-bold">
-                  {traineeProfile?.first_name?.[0]}{traineeProfile?.last_name?.[0]}
+          {/* HEADER - Adaptive mobile greeting + desktop quick actions */}
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+            <div className="flex items-center gap-3 sm:gap-4 min-w-0">
+              <Avatar className="size-12 sm:size-16 shrink-0 border-2 border-border">
+                {traineeProfile?.photo_path && (
+                  <AvatarImage
+                    src={getFileUrl(traineeProfile.photo_path)}
+                    alt={`${traineeProfile.first_name} ${traineeProfile.last_name}`.trim()}
+                  />
+                )}
+                <AvatarFallback className="bg-primary text-primary-foreground font-semibold text-sm sm:text-base">
+                  {traineeInitials}
                 </AvatarFallback>
               </Avatar>
-              <div>
-                <h1 className="text-3xl md:text-4xl font-bold text-gray-900 dark:text-white">
+              <div className="min-w-0 flex-1">
+                <h1 className="text-2xl sm:text-3xl md:text-4xl font-bold leading-tight tracking-[-0.02em] text-foreground break-words">
                   Welcome back, {traineeProfile?.first_name}
                 </h1>
                 {traineeProfile?.program && (
-                  <p className="text-lg text-gray-600 dark:text-gray-400 mt-1">
+                  <p className="text-sm sm:text-base text-muted-foreground mt-1 line-clamp-2">
                     {traineeProfile.program.name}
                   </p>
                 )}
               </div>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="hidden sm:flex items-center gap-2 shrink-0">
               <Link to="/settings">
-                <Button variant="outline" className="gap-2">
+                <Button
+                  variant="outline"
+                  className="gap-2 py-2 px-3.5 transition-[background-color,color,transform] duration-150 ease-out active:scale-[0.97] motion-reduce:active:scale-100"
+                >
                   <SettingsIcon className="size-4" />
                   <span>Settings</span>
                 </Button>
               </Link>
               <Link to="/trainee/profile">
-                <Button className="gap-2">
+                <Button className="gap-2 py-2 px-3.5 transition-[background-color,transform] duration-150 ease-out active:scale-[0.97] motion-reduce:active:scale-100">
                   <UserIcon className="size-4" />
                   <span>Profile</span>
                 </Button>
@@ -418,20 +430,20 @@ export default function TraineeDashboardPage() {
 
           {/* DOWNLOAD PWA APP BANNER */}
           {!isAppInstalled && (
-            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 p-3.5 rounded-lg border border-primary/20 bg-primary/5">
-              <div className="flex items-center gap-3">
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 p-4 rounded-xl border border-primary/20 bg-primary/5">
+              <div className="flex items-start sm:items-center gap-3 min-w-0">
                 <div className="flex size-9 items-center justify-center rounded-lg bg-primary/10 text-primary shrink-0">
                   <DownloadIcon className="size-5" />
                 </div>
-                <div>
+                <div className="min-w-0">
                   <p className="font-semibold text-sm text-foreground">Download the BMDC App (PWA)</p>
-                  <p className="text-xs text-muted-foreground">Install on your mobile or desktop for fast offline attendance, QR, and schedules.</p>
+                  <p className="text-xs text-muted-foreground mt-0.5 leading-relaxed">Install on your mobile or desktop for fast offline attendance, QR, and schedules.</p>
                 </div>
               </div>
-              <div className="flex items-center gap-2 shrink-0">
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
                 <Button
                   size="sm"
-                  className="gap-1.5 bg-primary hover:bg-primary/90 text-primary-foreground font-semibold"
+                  className="flex-1 sm:flex-none gap-1.5 py-2 px-3.5 bg-primary hover:bg-primary/90 text-primary-foreground font-semibold transition-[background-color,transform] duration-150 ease-out active:scale-[0.97] motion-reduce:active:scale-100"
                   onClick={async () => {
                     if (canInstall) {
                       const res = await promptPWAInstall();
@@ -444,8 +456,12 @@ export default function TraineeDashboardPage() {
                   <DownloadIcon className="size-3.5" />
                   <span>Download App</span>
                 </Button>
-                <Link to="/settings">
-                  <Button variant="outline" size="sm" className="text-xs">
+                <Link to="/settings" className="flex-1 sm:flex-none">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="w-full sm:w-auto py-2 px-3.5 text-xs transition-[background-color,transform] duration-150 ease-out active:scale-[0.97] motion-reduce:active:scale-100"
+                  >
                     Instructions
                   </Button>
                 </Link>
@@ -482,7 +498,7 @@ export default function TraineeDashboardPage() {
                 </div>
               </div>
               <Link to="/trainee/attendance" className="shrink-0">
-                <Button size="sm" className="w-full sm:w-auto gap-1.5 py-2 px-3.5 bg-red-600 hover:bg-red-700 text-white">
+                <Button size="sm" className="w-full sm:w-auto gap-1.5 py-2 px-3.5 bg-red-600 hover:bg-red-700 text-white transition-[background-color,transform] duration-150 ease-out active:scale-[0.97] motion-reduce:active:scale-100">
                   <Calendar className="size-4" />
                   Take Attendance
                 </Button>
@@ -491,19 +507,19 @@ export default function TraineeDashboardPage() {
           )}
 
           {'Notification' in window && !notificationsEnabled && !isOffline && (
-            <div className="flex items-start justify-between gap-4 p-4 rounded-xl border border-blue-200 bg-blue-50/80 dark:bg-blue-950/30 dark:border-blue-800">
-              <div className="flex items-start gap-3 flex-1">
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 sm:gap-4 p-4 rounded-xl border border-blue-200 bg-blue-50/80 dark:bg-blue-950/30 dark:border-blue-800">
+              <div className="flex items-start gap-3 flex-1 min-w-0">
                 <Bell className="size-5 text-blue-600 dark:text-blue-400 shrink-0 mt-0.5" />
-                <div>
+                <div className="min-w-0">
                   <p className="font-semibold text-sm text-blue-900 dark:text-blue-100">Enable Push Notifications</p>
                   <p className="text-xs text-blue-800 dark:text-blue-300 mt-0.5 leading-relaxed">Get reminders for morning &amp; afternoon attendance windows and schedule updates.</p>
                 </div>
               </div>
-              <Button 
+              <Button
                 onClick={handleEnableNotifications}
                 disabled={enablingPush}
                 size="sm"
-                className="shrink-0 gap-2 py-2 px-3.5"
+                className="w-full sm:w-auto shrink-0 gap-2 py-2 px-3.5 transition-[background-color,transform] duration-150 ease-out active:scale-[0.97] motion-reduce:active:scale-100"
               >
                 <Bell className="size-4" />
                 {enablingPush ? 'Enabling...' : 'Enable'}
@@ -534,7 +550,7 @@ export default function TraineeDashboardPage() {
             <UpcomingEventsCard upcomingSessions={upcomingSessions} excludedDates={excludedDates} />
           </div>
         </div>
-      </main>
+      </div>
     </DashboardLayout>
   );
 }

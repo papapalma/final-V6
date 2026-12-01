@@ -7,14 +7,16 @@
  *   whenever a sessionId exists for the selected date
  * - Translucent scrim + 220ms sheet entrance (att-modal-scrim / att-modal-panel)
  */
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Button } from '../ui/button';
 import { Separator } from '../ui/separator';
-import { MapPin, X, Loader2, ExternalLink } from 'lucide-react';
+import { MapPin, X, Loader2, ExternalLink, CheckCircle2, ShieldCheck } from 'lucide-react';
 import { toast } from 'sonner';
 import { getFileUrl } from '../../services/api';
 import attendanceService from '../../services/attendanceService';
 import AuthenticatedImage from './AuthenticatedImage';
+import { CvVerificationCard, extractCvVerification } from './CvAdvisoryBadge';
+import { useReviewAlerts } from '../../contexts/ReviewAlertsContext';
 import type { AttendanceRecord } from '../../services/attendanceService';
 import { getGpsAccuracyInfo } from '../../lib/gpsFormat';
 
@@ -53,6 +55,13 @@ export default function AttendanceDetailModal({
   onStatusUpdated,
 }: Props) {
   const [savingStatus, setSavingStatus] = useState<string | null>(null);
+  const [confirmingReview, setConfirmingReview] = useState(false);
+  const [locallyConfirmed, setLocallyConfirmed] = useState(false);
+  const { resolveCvAlert, optimisticallyClearCvAlert } = useReviewAlerts();
+
+  useEffect(() => {
+    setLocallyConfirmed(false);
+  }, [record?.id, isOpen]);
 
   if (!isOpen) return null;
 
@@ -63,10 +72,35 @@ export default function AttendanceDetailModal({
   const effectiveSessionId = record?.session_id ?? sessionId ?? null;
   const effectiveTraineeId = record?.trainee_id ?? effectiveTrainee?.id ?? null;
   const hasGps = record?.gps_lat != null && record?.gps_lng != null;
+  const cvVerification = extractCvVerification(record);
+  const isCvReviewed = Boolean(cvVerification?.staff_review || locallyConfirmed);
+  const needsCvReview = Boolean(
+    cvVerification &&
+      !isCvReviewed &&
+      (cvVerification.overall_status === 'flagged' ||
+        cvVerification.overall_status === 'needs_review')
+  );
 
   function formatTime(iso?: string | null): string {
     if (!iso) return '—';
     return new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  }
+
+  async function handleConfirmCvReviewed() {
+    if (!record?.id || confirmingReview) return;
+    setConfirmingReview(true);
+    try {
+      const ok = await resolveCvAlert(record.id, 'confirmed');
+      if (ok) {
+        setLocallyConfirmed(true);
+        toast.success('CV review confirmed and alert cleared');
+        onStatusUpdated();
+      } else {
+        toast.error('Failed to mark CV review as resolved');
+      }
+    } finally {
+      setConfirmingReview(false);
+    }
   }
 
   async function handleManualStatus(status: 'present' | 'late' | 'absent' | 'excused') {
@@ -79,6 +113,9 @@ export default function AttendanceDetailModal({
         status,
         notes: 'Manual override by staff',
       });
+      if (record?.id) {
+        optimisticallyClearCvAlert(record.id);
+      }
       toast.success(`Marked ${status}`);
       onStatusUpdated();
       onClose();
@@ -209,6 +246,45 @@ export default function AttendanceDetailModal({
                   </div>
                 </div>
               </div>
+
+              {/* Advisory Computer Vision Verification */}
+              {cvVerification && (
+                <div className="space-y-2">
+                  <CvVerificationCard verification={cvVerification} />
+                  {isCvReviewed ? (
+                    <div className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50/50 dark:border-emerald-900/60 dark:bg-emerald-950/20 py-2 px-3 text-xs text-emerald-800 dark:text-emerald-300">
+                      <CheckCircle2 className="size-4 shrink-0" />
+                      <span>
+                        Reviewed by staff
+                        {cvVerification.staff_review?.reviewed_at
+                          ? ` · ${new Date(cvVerification.staff_review.reviewed_at).toLocaleString()}`
+                          : ''}
+                      </span>
+                    </div>
+                  ) : canOverride && needsCvReview && record?.id ? (
+                    <div className="flex items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50/50 dark:border-amber-900/60 dark:bg-amber-950/20 py-2 px-3">
+                      <span className="text-xs text-amber-900 dark:text-amber-200">
+                        Verify selfie visually, then confirm or override status below.
+                      </span>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={confirmingReview || savingStatus !== null}
+                        onClick={handleConfirmCvReviewed}
+                        className="shrink-0 gap-1.5 py-2 px-3.5 text-xs border-emerald-300 text-emerald-700 hover:bg-emerald-50 dark:border-emerald-800 dark:text-emerald-300"
+                      >
+                        {confirmingReview ? (
+                          <Loader2 className="size-3.5 animate-spin" />
+                        ) : (
+                          <ShieldCheck className="size-3.5" />
+                        )}
+                        Confirm / Mark Reviewed
+                      </Button>
+                    </div>
+                  ) : null}
+                </div>
+              )}
 
               {/* GPS Info */}
               {hasGps ? (() => {

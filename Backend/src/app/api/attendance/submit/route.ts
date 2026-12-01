@@ -35,6 +35,7 @@ import { withErrorHandler } from '@/middleware/errorHandler';
 import { handleOptionsRequest } from '@/middleware/cors';
 import { checkRateLimit } from '@/utils/rateLimit';
 import { activityLogService } from '@/services/activityLogService';
+import { logger } from '@/utils/logger';
 import { attendanceService } from '@/services/attendanceService';
 import {
   UPLOAD_BASE_DIR,
@@ -54,6 +55,14 @@ import { reverseGeocode } from '@/lib/reverseGeocode';
 import { maybeEncrypt, isEncryptionEnabled } from '@/lib/fileEncryption';
 import { checkDuplicateSubmission, recordSubmission } from '@/lib/duplicateSubmissionDetection';
 import { getPHTDateComponents } from '@/lib/timezone';
+import { FeatureKey, isFeatureEnabled, getFeatureFlagConfig } from '@/lib/featureFlags';
+import { parseCvVerificationPayload, resolveCvConfig } from '@/lib/cvVerification';
+import {
+  buildCvAlertItem,
+  emitReviewAlert,
+  extractCvFromAttendanceRow,
+  isCvAlertUnreviewed,
+} from '@/services/reviewAlertService';
 
 // ---------------------------------------------------------------------------
 // Validation schema for non-file fields
@@ -66,6 +75,7 @@ const submitFieldsSchema = z.object({
   gps_accuracy:  z.string().optional().nullable(),
   gps_address:   z.string().optional().nullable(),
   device_info:   z.string().optional().nullable(),  // JSON string
+  cv_verification: z.string().optional().nullable(), // Advisory on-device CV JSON string
   idempotency_key: z.string().uuid().optional().nullable(),  // Task 19: idempotency key
 });
 
@@ -126,10 +136,10 @@ async function resolveTrainee(userId: string) {
 
   if (enrollErr) return null;
 
-  // Get trainee profile for name fields
+  // Get trainee profile for name fields and approved reference photo
   const { data: trainee, error: traineeErr } = await supabaseAdmin
     .from('trainees')
-    .select('id, first_name, last_name')
+    .select('id, first_name, last_name, photo_path')
     .eq('id', traineeId)
     .single();
 
@@ -140,6 +150,7 @@ async function resolveTrainee(userId: string) {
     tenant_id: tenantId,
     first_name: trainee.first_name,
     last_name: trainee.last_name,
+    photo_path: trainee.photo_path ?? null,
     program_id: enrollment?.program_id || null,
   };
 }
@@ -235,8 +246,21 @@ export const GET = withErrorHandler(async (request: NextRequest) => {
 
   const { searchParams } = new URL(request.url);
 
-  // ?window=true — current window status
+  // ?window=true — current window status (+ advisory CV flag/config for trainee camera)
   if (searchParams.get('window') === 'true') {
+    const cvEnabled = await isFeatureEnabled(
+      trainee.tenant_id,
+      FeatureKey.CV_FACE_VERIFICATION
+    );
+    const cvRawConfig = cvEnabled
+      ? await getFeatureFlagConfig(trainee.tenant_id, FeatureKey.CV_FACE_VERIFICATION)
+      : null;
+    const cvFaceVerification = {
+      enabled: cvEnabled,
+      reference_photo_path: cvEnabled ? trainee.photo_path : null,
+      config: resolveCvConfig(cvRawConfig),
+    };
+
     if (!trainee.program_id) {
       return successResponse({
         isOpen: false,
@@ -245,6 +269,7 @@ export const GET = withErrorHandler(async (request: NextRequest) => {
         window_close: null,
         seconds_until_open: null,
         seconds_until_close: null,
+        cv_face_verification: cvFaceVerification,
       });
     }
 
@@ -252,7 +277,10 @@ export const GET = withErrorHandler(async (request: NextRequest) => {
       trainee.program_id,
       trainee.tenant_id
     );
-    return successResponse(status);
+    return successResponse({
+      ...status,
+      cv_face_verification: cvFaceVerification,
+    });
   }
 
   // ?month=YYYY-MM — monthly calendar
@@ -314,6 +342,7 @@ const rawFields = {
   gps_accuracy:  formData.get('gps_accuracy'),
   gps_address:   formData.get('gps_address'),
   device_info:   formData.get('device_info'),
+  cv_verification: formData.get('cv_verification'),
   idempotency_key: formData.get('idempotency_key'),  // Task 19: idempotency key
   };
 
@@ -552,6 +581,12 @@ const ip =
   }
   deviceInfo.ip = ip;
 
+  // Parse optional advisory CV payload only when tenant flag is enabled (never blocks submission)
+  const cvEnabled = await isFeatureEnabled(tenantId, FeatureKey.CV_FACE_VERIFICATION);
+  const cvVerification = cvEnabled
+    ? parseCvVerificationPayload(fields.cv_verification)
+    : null;
+
   // Submit attendance
 
 const record = await attendanceService.submitTraineeAttendance({
@@ -564,8 +599,40 @@ const record = await attendanceService.submitTraineeAttendance({
   gps_accuracy:  gpsAcc,
   gps_address:   gpsAddress,
   device_info:   deviceInfo,
+  cv_verification: cvVerification,
   tenant_id:  tenantId,
   });
+
+  // Emit real-time staff review alert over SSE if CV flagged or needs review (never blocks submission)
+  try {
+    const savedCv = extractCvFromAttendanceRow(record as any);
+    if (isCvAlertUnreviewed(savedCv) && savedCv) {
+      const { data: prog } = await supabaseAdmin
+        .from('programs')
+        .select('name')
+        .eq('id', trainee.program_id)
+        .maybeSingle();
+      const traineeName = `${trainee.first_name || ''} ${trainee.last_name || ''}`.trim() || 'Trainee';
+      emitReviewAlert(
+        tenantId,
+        buildCvAlertItem({
+          attendanceId: record.id,
+          traineeId: trainee.id,
+          traineeName,
+          programId: trainee.program_id,
+          programName: prog?.name || 'Training Program',
+          date: today,
+          cv: savedCv,
+          createdAt: record.updated_at || new Date().toISOString(),
+        })
+      );
+    }
+  } catch (alertErr: any) {
+    logger.warn('[REVIEW_ALERTS] Failed to emit CV review SSE alert', {
+      attendanceId: record.id,
+      error: alertErr?.message,
+    });
+  }
 
   // Task 19: Record idempotency key for duplicate detection
   if (fields.idempotency_key) {
@@ -588,6 +655,7 @@ const record = await attendanceService.submitTraineeAttendance({
   session_label: fields.session_label,
   status:  record.status,
   selfie_path:   selfiePath,
+  ...(cvVerification ? { cv_status: cvVerification.status, cv_similarity: cvVerification.similarity_score } : {}),
   }
   );
 

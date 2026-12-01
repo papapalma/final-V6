@@ -115,6 +115,23 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
+  // Cache-first for local Computer Vision model weights (/models/) so offline check-ins stay fast
+  if (url.pathname.startsWith('/models/')) {
+    event.respondWith(
+      caches.match(request).then((cachedModel) => {
+        if (cachedModel) return cachedModel;
+        return fetch(request).then((networkResponse) => {
+          if (networkResponse && networkResponse.status === 200 && networkResponse.type === 'basic') {
+            const copy = networkResponse.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+          }
+          return networkResponse;
+        });
+      })
+    );
+    return;
+  }
+
   // Network-first for JS/CSS bundles, PWA manifest, and app icons so updates take effect immediately
   const isNetworkFirstAsset =
     url.pathname.startsWith('/assets/') ||

@@ -27,6 +27,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { validateOTP, markOTPAsVerified, getRemainingAttempts } from '@/services/otpService';
 import { supabaseAdmin } from '@/lib/supabase-admin';
 import { logger } from '@/utils/logger';
+import { isRateLimitDisabled } from '@/utils/rateLimit';
 
 interface Verify2FARequest {
   email: string;
@@ -73,7 +74,7 @@ const validationResult = await validateOTP(email, code, '2fa');
 
   // Return 429 if locked out
 
-if (remainingAttempts === 0) {
+if (!isRateLimitDisabled() && remainingAttempts === 0) {
   return NextResponse.json(
   {
   error: 'Too many failed attempts. Please request a new code.',

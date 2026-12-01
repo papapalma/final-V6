@@ -16,6 +16,7 @@ import {
   pathBelongsToTenant,
 } from '@/lib/fileStorage';
 import { logger } from '@/utils/logger';
+import type { RequirementOcrAnalysis } from '@/types/advisory';
 
 // Valid requirement types
 export const REQUIREMENT_TYPES = [
@@ -53,6 +54,7 @@ export interface TrainingRequirementFile {
   uploaded_at: string;
   updated_at: string;
   deleted_at: string | null;
+  ocr_analysis?: RequirementOcrAnalysis | null;
 }
 
 export interface UploadRequirementFileParams {
@@ -73,6 +75,7 @@ export interface TrainingRequirementFileResponse {
   file_size_bytes: number;
   uploaded_at: string;
   uploaded_by: string;
+  ocr_analysis?: RequirementOcrAnalysis | null;
 }
 
 /**
@@ -312,19 +315,65 @@ async function syncEnrollmentRequirementsForFile(
 }
 
 /**
+ * Persist advisory OCR analysis JSONB on a requirement file record.
+ * Strictly non-fatal: if migration 018 (ocr_analysis column) has not been applied yet,
+ * logs a warning and returns without affecting the uploaded file.
+ */
+export async function saveRequirementOcrAnalysis(
+  tenantId: string,
+  fileId: string,
+  ocrAnalysis: RequirementOcrAnalysis
+): Promise<boolean> {
+  try {
+    const { error } = await supabaseAdmin
+      .from('training_requirement_files')
+      .update({ ocr_analysis: ocrAnalysis })
+      .eq('id', fileId)
+      .eq('tenant_id', tenantId);
+
+    if (error) {
+      logger.warn('[TRAINING_REQUIREMENT] Could not persist ocr_analysis (non-fatal)', {
+        fileId,
+        error: error.message,
+      });
+      return false;
+    }
+    return true;
+  } catch (err: any) {
+    logger.warn('[TRAINING_REQUIREMENT] Unexpected error saving ocr_analysis (non-fatal)', {
+      fileId,
+      error: err?.message ?? String(err),
+    });
+    return false;
+  }
+}
+
+/**
  * Get all training requirement files for a trainee (not deleted)
  */
 export async function getTraineeRequirementFiles(
   tenantId: string,
   traineeId: string
 ): Promise<TrainingRequirementFileResponse[]> {
-  const { data, error } = await supabaseAdmin
+  let { data, error } = await supabaseAdmin
     .from('training_requirement_files')
-    .select('id, requirement_type, file_path, file_name, file_size_bytes, uploaded_at, uploaded_by')
+    .select('id, requirement_type, file_path, file_name, file_size_bytes, uploaded_at, uploaded_by, ocr_analysis')
     .eq('tenant_id', tenantId)
     .eq('trainee_id', traineeId)
     .is('deleted_at', null)
     .order('uploaded_at', { ascending: false });
+
+  if (error && /ocr_analysis/i.test(error.message || '')) {
+    const fallback = await supabaseAdmin
+      .from('training_requirement_files')
+      .select('id, requirement_type, file_path, file_name, file_size_bytes, uploaded_at, uploaded_by')
+      .eq('tenant_id', tenantId)
+      .eq('trainee_id', traineeId)
+      .is('deleted_at', null)
+      .order('uploaded_at', { ascending: false });
+    data = fallback.data as any;
+    error = fallback.error;
+  }
 
   if (error) {
     throw error;
@@ -341,14 +390,27 @@ export async function getRequirementFile(
   traineeId: string,
   requirementType: RequirementType
 ): Promise<TrainingRequirementFileResponse | null> {
-  const { data, error } = await supabaseAdmin
+  let { data, error } = await supabaseAdmin
     .from('training_requirement_files')
-    .select('id, requirement_type, file_path, file_name, file_size_bytes, uploaded_at, uploaded_by')
+    .select('id, requirement_type, file_path, file_name, file_size_bytes, uploaded_at, uploaded_by, ocr_analysis')
     .eq('tenant_id', tenantId)
     .eq('trainee_id', traineeId)
     .eq('requirement_type', requirementType)
     .is('deleted_at', null)
     .single();
+
+  if (error && /ocr_analysis/i.test(error.message || '')) {
+    const fallback = await supabaseAdmin
+      .from('training_requirement_files')
+      .select('id, requirement_type, file_path, file_name, file_size_bytes, uploaded_at, uploaded_by')
+      .eq('tenant_id', tenantId)
+      .eq('trainee_id', traineeId)
+      .eq('requirement_type', requirementType)
+      .is('deleted_at', null)
+      .single();
+    data = fallback.data as any;
+    error = fallback.error;
+  }
 
   if (error && error.code !== 'PGRST116') {
     // PGRST116 is "not found" which is expected

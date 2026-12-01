@@ -51,6 +51,8 @@ const descriptions: Record<string, string> = {
     [FeatureKey.WHATSAPP_NOTIFICATIONS]: 'WhatsApp Business API notifications',
     [FeatureKey.EMAIL_NOTIFICATIONS]: 'SMTP email notifications',
     [FeatureKey.SOCIAL_PROGRAM_SHARING]: 'Social program sharing and enrollment links',
+    [FeatureKey.CV_FACE_VERIFICATION]: 'Advisory on-device Computer Vision face verification and liveness check for attendance selfies',
+    [FeatureKey.OCR_DOCUMENT_SCREENING]: 'Advisory offline OCR, blur quality, and keyword/name pre-screening for uploaded requirement documents',
   };
 
   const enriched = (data ?? []).map((flag) => ({

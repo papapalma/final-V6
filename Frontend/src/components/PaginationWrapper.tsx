@@ -8,6 +8,7 @@ import {
   PaginationNext,
   PaginationPrevious,
 } from './ui/pagination';
+import { cn } from './ui/utils';
 
 interface PaginationWrapperProps {
   currentPage: number;
@@ -47,19 +48,34 @@ export const PaginationWrapper: React.FC<PaginationWrapperProps> = ({
     onPageChange(Math.min(totalPages, currentPage + 1));
   };
 
+  const hasSummary = itemsCount !== undefined && itemsPerPage !== undefined;
+  const startItem =
+    hasSummary && itemsCount > 0 ? (currentPage - 1) * itemsPerPage + 1 : 0;
+  const endItem =
+    hasSummary && itemsCount > 0
+      ? Math.min(currentPage * itemsPerPage, itemsCount)
+      : 0;
+
   return (
-    <div className={`flex flex-col items-center gap-4 ${className}`}>
-      {/* Optional: Show item count info */}
-      {itemsCount !== undefined && itemsPerPage !== undefined && (
-        <p className="text-sm text-muted-foreground">
-          Page {currentPage} of {totalPages}
-          {itemsCount > 0 && ` · ${itemsCount} item${itemsCount !== 1 ? 's' : ''}`}
+    <div
+      className={cn(
+        hasSummary
+          ? 'flex w-full flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between'
+          : 'flex w-full items-center justify-center',
+        className,
+      )}
+    >
+      {/* Optional: Show item range info matching ActivityLogsPage */}
+      {hasSummary && (
+        <p className="text-center text-xs text-muted-foreground sm:text-left sm:whitespace-nowrap">
+          Showing {startItem} to {endItem} of {itemsCount}{' '}
+          {itemsCount === 1 ? 'item' : 'items'}
         </p>
       )}
 
       {/* Pagination Controls */}
-      <Pagination>
-        <PaginationContent>
+      <Pagination className={hasSummary ? 'w-full sm:w-auto' : undefined}>
+        <PaginationContent className={hasSummary ? 'sm:justify-end' : undefined}>
           {/* Previous Button */}
           <PaginationItem>
             <PaginationPrevious

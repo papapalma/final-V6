@@ -23,10 +23,19 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
 import { RequirementDefinitionsList } from './RequirementDefinitionsList';
 import * as useRequirementDefinitionsHook from '../hooks/useRequirementDefinitions';
+import * as useUpdateRequirementDefinitionHook from '../hooks/useUpdateRequirementDefinition';
+import { toast } from 'sonner';
 import type { RequirementDefinition } from '../types/requirementDefinition';
 
-// Mock the hook
+// Mock the hooks & toast
 vi.mock('../hooks/useRequirementDefinitions');
+vi.mock('../hooks/useUpdateRequirementDefinition');
+vi.mock('sonner', () => ({
+  toast: {
+    success: vi.fn(),
+    error: vi.fn(),
+  },
+}));
 vi.mock('../utils/logger', () => ({
   default: {
     info: vi.fn(),
@@ -88,9 +97,22 @@ describe('RequirementDefinitionsList Component', () => {
   const mockUseRequirementDefinitions = vi.mocked(
     useRequirementDefinitionsHook.useRequirementDefinitions
   );
+  const mockUseUpdateRequirementDefinition = vi.mocked(
+    useUpdateRequirementDefinitionHook.useUpdateRequirementDefinition
+  );
+  const mockUpdateRequirement = vi.fn();
 
   beforeEach(() => {
     vi.clearAllMocks();
+    mockUpdateRequirement.mockResolvedValue({});
+    mockUseUpdateRequirementDefinition.mockReturnValue({
+      mutate: mockUpdateRequirement,
+      mutateAsync: mockUpdateRequirement,
+      isPending: false,
+      isError: false,
+      error: null,
+      data: undefined,
+    });
   });
 
   it('should display loading skeleton while fetching data', () => {
@@ -631,6 +653,7 @@ describe('RequirementDefinitionsList Component', () => {
     await waitFor(() => {
       expect(screen.getByText('View Details')).toBeInTheDocument();
       expect(screen.getByText('Edit')).toBeInTheDocument();
+      expect(screen.getByText('Make Optional')).toBeInTheDocument();
       expect(screen.getByText('Deactivate')).toBeInTheDocument();
       expect(screen.getByText('Delete')).toBeInTheDocument();
     });
@@ -784,5 +807,218 @@ describe('RequirementDefinitionsList Component', () => {
 
     // Verify search has been performed
     expect(searchInput).toHaveValue('birth');
+  });
+
+  it('should toggle a mandatory requirement to optional via action menu', async () => {
+    const mockRefetch = vi.fn().mockResolvedValue(undefined);
+    const requirement = createMockRequirement({
+      id: 'req-1',
+      display_name: 'Birth Certificate',
+      is_mandatory: true,
+      is_active: true,
+    });
+
+    mockUseRequirementDefinitions.mockReturnValue({
+      data: [requirement],
+      isLoading: false,
+      isError: false,
+      error: null,
+      pagination: {
+        page: 1,
+        limit: 20,
+        total: 1,
+        totalPages: 1,
+        hasNextPage: false,
+        hasPreviousPage: false,
+      },
+      refetch: mockRefetch,
+    });
+
+    render(<RequirementDefinitionsList />, {
+      wrapper: createTestWrapper(),
+    });
+
+    await userEvent.click(
+      screen.getByRole('button', { name: /Actions for Birth Certificate/i })
+    );
+    await userEvent.click(await screen.findByText('Make Optional'));
+
+    await waitFor(() => {
+      expect(mockUpdateRequirement).toHaveBeenCalledWith('req-1', {
+        isMandatory: false,
+      });
+      expect(toast.success).toHaveBeenCalledWith(
+        '"Birth Certificate" marked as optional'
+      );
+      expect(mockRefetch).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('should allow toggling mandatory on an inactive optional requirement', async () => {
+    const mockRefetch = vi.fn().mockResolvedValue(undefined);
+    const requirement = createMockRequirement({
+      id: 'req-2',
+      display_name: 'Marriage Certificate',
+      is_mandatory: false,
+      is_active: false,
+    });
+
+    mockUseRequirementDefinitions.mockReturnValue({
+      data: [requirement],
+      isLoading: false,
+      isError: false,
+      error: null,
+      pagination: {
+        page: 1,
+        limit: 20,
+        total: 1,
+        totalPages: 1,
+        hasNextPage: false,
+        hasPreviousPage: false,
+      },
+      refetch: mockRefetch,
+    });
+
+    render(<RequirementDefinitionsList />, {
+      wrapper: createTestWrapper(),
+    });
+
+    await userEvent.click(
+      screen.getByRole('button', { name: /Actions for Marriage Certificate/i })
+    );
+    await userEvent.click(await screen.findByText('Make Mandatory'));
+
+    await waitFor(() => {
+      expect(mockUpdateRequirement).toHaveBeenCalledWith('req-2', {
+        isMandatory: true,
+      });
+      expect(toast.success).toHaveBeenCalledWith(
+        '"Marriage Certificate" marked as mandatory'
+      );
+      expect(mockRefetch).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('should scope pending state per row and apply settle animation after resolving', async () => {
+    let resolveMutation!: (value: unknown) => void;
+    mockUpdateRequirement.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveMutation = resolve;
+        })
+    );
+
+    const mockRefetch = vi.fn().mockResolvedValue(undefined);
+    const requirements = [
+      createMockRequirement({
+        id: 'req-1',
+        display_name: 'Birth Certificate',
+        is_mandatory: true,
+      }),
+      createMockRequirement({
+        id: 'req-2',
+        display_name: 'Valid ID',
+        is_mandatory: false,
+      }),
+    ];
+
+    mockUseRequirementDefinitions.mockReturnValue({
+      data: requirements,
+      isLoading: false,
+      isError: false,
+      error: null,
+      pagination: {
+        page: 1,
+        limit: 20,
+        total: 2,
+        totalPages: 1,
+        hasNextPage: false,
+        hasPreviousPage: false,
+      },
+      refetch: mockRefetch,
+    });
+
+    render(<RequirementDefinitionsList />, {
+      wrapper: createTestWrapper(),
+    });
+
+    await userEvent.click(
+      screen.getByRole('button', { name: /Actions for Birth Certificate/i })
+    );
+    await userEvent.click(await screen.findByText('Make Optional'));
+
+    // Row 1 Mandatory badge shows pending state + aria-busy
+    const row1 = screen.getByText('Birth Certificate').closest('tr')!;
+    const row1MandatoryBadge = within(row1).getByText('Yes');
+    expect(row1MandatoryBadge).toHaveClass('req-badge-pending');
+    expect(row1MandatoryBadge).toHaveAttribute('aria-busy', 'true');
+
+    // Row 2 remains unaffected and interactive
+    const row2 = screen.getByText('Valid ID').closest('tr')!;
+    const row2MandatoryBadge = within(row2).getByText('No');
+    expect(row2MandatoryBadge).not.toHaveClass('req-badge-pending');
+
+    await userEvent.click(
+      screen.getByRole('button', { name: /Actions for Valid ID/i })
+    );
+    const row2Toggle = await screen.findByText('Make Mandatory');
+    expect(row2Toggle.closest('[role="menuitem"]')).not.toHaveAttribute(
+      'data-disabled'
+    );
+
+    // Resolve Row 1 mutation -> pending clears and settle animation triggers
+    resolveMutation({});
+    await waitFor(() => {
+      expect(row1MandatoryBadge).not.toHaveClass('req-badge-pending');
+      expect(row1MandatoryBadge).not.toHaveAttribute('aria-busy');
+      expect(row1MandatoryBadge).toHaveClass('req-badge-settle');
+    });
+  });
+
+  it('should show error toast and clear pending state when mandatory toggle fails', async () => {
+    mockUpdateRequirement.mockRejectedValueOnce(new Error('Network failure'));
+    const mockRefetch = vi.fn().mockResolvedValue(undefined);
+    const requirement = createMockRequirement({
+      id: 'req-1',
+      display_name: 'Birth Certificate',
+      is_mandatory: true,
+    });
+
+    mockUseRequirementDefinitions.mockReturnValue({
+      data: [requirement],
+      isLoading: false,
+      isError: false,
+      error: null,
+      pagination: {
+        page: 1,
+        limit: 20,
+        total: 1,
+        totalPages: 1,
+        hasNextPage: false,
+        hasPreviousPage: false,
+      },
+      refetch: mockRefetch,
+    });
+
+    render(<RequirementDefinitionsList />, {
+      wrapper: createTestWrapper(),
+    });
+
+    await userEvent.click(
+      screen.getByRole('button', { name: /Actions for Birth Certificate/i })
+    );
+    await userEvent.click(await screen.findByText('Make Optional'));
+
+    await waitFor(() => {
+      expect(toast.error).toHaveBeenCalledWith(
+        'Failed to update mandatory requirement status'
+      );
+      expect(mockRefetch).not.toHaveBeenCalled();
+    });
+
+    const row1 = screen.getByText('Birth Certificate').closest('tr')!;
+    const badge = within(row1).getByText('Yes');
+    expect(badge).not.toHaveClass('req-badge-pending');
+    expect(badge).not.toHaveClass('req-badge-settle');
   });
 });

@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth, TenantSelectionRequired } from '../contexts/AuthContext';
 import { Button } from './ui/button';
@@ -6,19 +6,23 @@ import { Input } from './ui/input';
 import { Label } from './ui/label';
 import { Badge } from './ui/badge';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from './ui/dialog';
-import { Eye, EyeOff, Building2, Loader2, Check, AlertCircle } from 'lucide-react';
+import { Eye, EyeOff, Building2, AlertCircle } from 'lucide-react';
 import { toast } from 'sonner';
 import { UserRole } from '../utils/roles';
 import authService from '../services/authService';
 import { BrandLogo } from './BrandLogo';
 import { verificationService } from '../services/verificationService';
+import { OTPInput } from './auth/OTPInput';
 import { OTPVerificationStep } from './auth/OTPVerificationStep';
 
 interface LoginModalProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onSwitchToSignup?: () => void;
-  preFilledUsername?: string;  // NEW - optional pre-filled username from registration
+  preFilledEmail?: string;
+  onClearPreFill?: () => void;
+  /** @deprecated Use preFilledEmail instead */
+  preFilledUsername?: string;
 }
 
 /** Determine the correct post-login route for a given role. */
@@ -30,15 +34,56 @@ function getDashboardRoute(role: UserRole | string): string {
   }
 }
 
-export default function LoginModal({ open, onOpenChange, onSwitchToSignup, preFilledUsername }: LoginModalProps) {
+export default function LoginModal({
+  open,
+  onOpenChange,
+  onSwitchToSignup,
+  preFilledEmail,
+  onClearPreFill,
+  preFilledUsername,
+}: LoginModalProps) {
   const navigate = useNavigate();
-  const { login, selectTenant, isAuthenticated, user } = useAuth();
+  const { login, selectTenant, isAuthenticated, user, getLastLoginError } = useAuth();
+  const resolvedPreFillEmail = preFilledEmail || preFilledUsername || '';
 
   // ── Credentials step ─────────────────────────────────────────────────────
   const [email, setEmail]               = useState('');
-  const [password, setPassword]         = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading]           = useState(false);
+  const [loginError, setLoginError]     = useState<string | null>(null);
+  // Uncontrolled ref-backed login password input prevents mobile IME caret-to-0 resets inside Radix Portals
+  const loginPasswordRef                = useRef<HTMLInputElement>(null);
+  const [formResetKey, setFormResetKey] = useState(0);
+  const wasOpenRef                      = useRef(false);
+  const forgotNewPasswordRef            = useRef<HTMLInputElement>(null);
+  const forgotConfirmPasswordRef        = useRef<HTMLInputElement>(null);
+
+  const toggleVisibilityPreserveCaret = (
+    inputRef: React.RefObject<HTMLInputElement | null>,
+    setter: React.Dispatch<React.SetStateAction<boolean>>
+  ) => {
+    const el = inputRef.current;
+    const selStart = el?.selectionStart ?? null;
+    const selEnd = el?.selectionEnd ?? null;
+    const wasFocused = typeof document !== 'undefined' && document.activeElement === el;
+
+    setter((prev) => !prev);
+
+    if (wasFocused && el) {
+      requestAnimationFrame(() => {
+        const target = inputRef.current;
+        if (!target) return;
+        const pos = selStart ?? target.value.length;
+        const end = selEnd ?? pos;
+        try {
+          target.focus({ preventScroll: true });
+          target.setSelectionRange(pos, end);
+        } catch {
+          // Ignore selection errors in environments without setSelectionRange support
+        }
+      });
+    }
+  };
 
   // ── Forgot Password step ─────────────────────────────────────────────────
   const [forgotPasswordStep, setForgotPasswordStep] = useState(false);
@@ -84,15 +129,16 @@ export default function LoginModal({ open, onOpenChange, onSwitchToSignup, preFi
   const totalSteps = isMultiTenantContext ? 3 : 2;
   const currentStep = twoFAStep ? totalSteps : (tenantStep ? 2 : 1);
 
-  // Pre-fill username when modal opens with a pre-filled username from registration
+  // Pre-fill email once when modal transitions from closed -> open after registration
   useEffect(() => {
-    if (open && preFilledUsername) {
-      setEmail(preFilledUsername);
-      console.log('[LoginModal] Pre-filled username from registration', {
-        username: preFilledUsername,
-      });
+    if (open && !wasOpenRef.current) {
+      if (resolvedPreFillEmail) {
+        setEmail(resolvedPreFillEmail);
+      }
+      setLoginError(null);
     }
-  }, [open, preFilledUsername]);
+    wasOpenRef.current = open;
+  }, [open, resolvedPreFillEmail]);
 
   // When already authenticated, close and go to the right dashboard
   useEffect(() => {
@@ -159,8 +205,12 @@ export default function LoginModal({ open, onOpenChange, onSwitchToSignup, preFi
 
   const resetState = () => {
     setEmail('');
-    setPassword('');
+    setLoginError(null);
     setShowPassword(false);
+    if (loginPasswordRef.current) {
+      loginPasswordRef.current.value = '';
+    }
+    setFormResetKey((k) => k + 1);
     setTenantStep(false);
     setPendingSelection(null);
     setSelectedTenantId('');
@@ -191,16 +241,28 @@ export default function LoginModal({ open, onOpenChange, onSwitchToSignup, preFi
     setCanResendForgotPassword(true);
   };
 
+  const handleOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen) {
+      resetState();
+      onClearPreFill?.();
+    }
+    onOpenChange(nextOpen);
+  };
+
   // ── Step 1: credential submit ─────────────────────────────────────────────
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const submittedPassword = loginPasswordRef.current?.value ?? '';
+    setLoginError(null);
     setLoading(true);
 
     try {
-      const result = await login(email, password);
+      const result = await login(email.trim(), submittedPassword);
 
       if (result === false) {
-        toast.error('Invalid email or password');
+        const errorMessage = getLastLoginError?.() || 'Invalid email or password';
+        setLoginError(errorMessage);
+        toast.error(errorMessage);
         return;
       }
 
@@ -218,16 +280,19 @@ export default function LoginModal({ open, onOpenChange, onSwitchToSignup, preFi
       // Complete login immediately (no 2FA required)
       await handleLoginSuccess(email);
     } catch {
-      toast.error('Login failed. Please try again.');
+      const fallbackMsg = 'Login failed. Please try again.';
+      setLoginError(fallbackMsg);
+      toast.error(fallbackMsg);
     } finally {
       setLoading(false);
     }
   };
 
   // ── Step 1.5: Login success handler - skip 2FA ────────────────────
-  const handleLoginSuccess = async (userEmail: string, isVerified?: boolean, userRole?: string) => {
+  const handleLoginSuccess = async (_userEmail: string, _isVerified?: boolean, _userRole?: string) => {
     // Email verification is only required during signup, not during login
     // Complete login immediately without any 2FA/verification step
+    onClearPreFill?.();
     onOpenChange(false);
     resetState();
     return;
@@ -494,23 +559,24 @@ export default function LoginModal({ open, onOpenChange, onSwitchToSignup, preFi
     newPassword === confirmPassword;
 
   return (
-    <Dialog open={open} onOpenChange={(v) => { if (!v) resetState(); onOpenChange(v); }}>
-      <DialogContent 
+    <Dialog open={open} onOpenChange={handleOpenChange}>
+      <DialogContent
+        onOpenAutoFocus={(e) => e.preventDefault()}
         className="max-w-md max-h-[88vh] sm:max-h-[85vh] overflow-hidden flex flex-col p-0"
-        style={{ 
+        style={{
           width: 'calc(100% - 2rem)',
-          maxWidth: '28rem'
+          maxWidth: '28rem',
         }}
       >
 
         {/* ── 2FA verification step ── */}
         {twoFAStep ? (
-          <>
-            <DialogHeader className="px-4 sm:px-6 pt-4 sm:pt-6 pb-3 sm:pb-4">
+          <div key="view-2fa" className="auth-step-enter flex flex-col flex-1 overflow-hidden">
+            <DialogHeader className="px-4 sm:px-6 pt-6 pb-4">
               <div className="mx-auto mb-3 sm:mb-4 flex size-14 sm:size-16 items-center justify-center rounded-2xl bg-primary shadow-lg">
                 <span className="text-2xl text-primary-foreground">🔐</span>
               </div>
-              <div className="text-center text-sm font-medium text-muted-foreground mb-2">
+              <div className="text-center text-sm font-medium text-muted-foreground mb-1">
                 Step {currentStep} of {totalSteps}
               </div>
               <DialogTitle className="text-center">Email Verification</DialogTitle>
@@ -519,7 +585,7 @@ export default function LoginModal({ open, onOpenChange, onSwitchToSignup, preFi
               </DialogDescription>
             </DialogHeader>
 
-            <div className="flex-1 overflow-y-auto px-4 sm:px-6 pb-4 sm:pb-6">
+            <div className="flex-1 overflow-y-auto px-4 sm:px-6 pb-6">
               <OTPVerificationStep
                 title="Email Verification"
                 description="Enter the 6-digit code sent to your email"
@@ -533,21 +599,22 @@ export default function LoginModal({ open, onOpenChange, onSwitchToSignup, preFi
                 canResend={canResend}
                 resendCountdown={resendCountdown}
                 onSendCode={() => handleSend2FACode(twoFAEmail)}
+                onCodeChange={setVerificationCode}
                 onVerifyCode={(code) => handleVerify2FACode(code)}
                 onResendCode={handleResend2FACode}
                 onBack={resetState}
                 showMethodSelection={false}
               />
             </div>
-          </>
+          </div>
         ) : tenantStep && pendingSelection ? (
           /* ── Tenant selection step ── */
-          <>
-            <DialogHeader className="px-4 sm:px-6 pt-4 sm:pt-6 pb-3 sm:pb-4">
+          <div key="view-tenant" className="auth-step-enter flex flex-col flex-1 overflow-hidden">
+            <DialogHeader className="px-4 sm:px-6 pt-6 pb-4">
               <div className="mx-auto mb-3 sm:mb-4 flex size-14 sm:size-16 items-center justify-center rounded-2xl bg-primary shadow-lg">
                 <Building2 className="size-8 text-primary-foreground" />
               </div>
-              <div className="text-center text-sm font-medium text-muted-foreground mb-2">
+              <div className="text-center text-sm font-medium text-muted-foreground mb-1">
                 Step 2 of 3
               </div>
               <DialogTitle className="text-center">Select Organization</DialogTitle>
@@ -556,13 +623,14 @@ export default function LoginModal({ open, onOpenChange, onSwitchToSignup, preFi
               </DialogDescription>
             </DialogHeader>
 
-            <div className="flex-1 overflow-y-auto px-6 pb-2">
+            <div className="flex-1 overflow-y-auto px-4 sm:px-6 pb-4">
               <div className="space-y-2">
                 {pendingSelection.tenants.map((tenant) => (
                   <button
                     key={tenant.id}
+                    type="button"
                     onClick={() => setSelectedTenantId(tenant.id)}
-                    className={`w-full rounded-lg border p-4 text-left transition-colors ${
+                    className={`w-full rounded-xl border p-4 text-left transition-colors active:scale-[0.985] ${
                       selectedTenantId === tenant.id
                         ? 'border-primary bg-primary/5'
                         : 'border-border hover:bg-muted'
@@ -579,56 +647,62 @@ export default function LoginModal({ open, onOpenChange, onSwitchToSignup, preFi
               </div>
             </div>
 
-            <div className="flex gap-2 border-t px-4 sm:px-6 py-3 sm:py-4 bg-muted/30">
+            <div className="flex gap-3 border-t px-4 sm:px-6 py-4 bg-muted/30">
               <Button
                 variant="outline"
-                className="flex-1"
+                className="flex-1 py-2.5 px-4 active:scale-[0.97]"
                 onClick={resetState}
                 disabled={selectingTenant}
               >
                 Back
               </Button>
               <Button
-                className="flex-1"
+                className="flex-1 py-2.5 px-4 active:scale-[0.97]"
                 onClick={handleSelectTenant}
                 disabled={!selectedTenantId || selectingTenant}
               >
                 {selectingTenant ? 'Signing in...' : 'Continue'}
               </Button>
             </div>
-          </>
+          </div>
         ) : forgotPasswordStep ? (
           /* ── Forgot Password Flow ── */
-          <>
-            <DialogHeader className="px-4 sm:px-6 pt-4 sm:pt-6 pb-3 sm:pb-4">
-              <div className="mx-auto mb-4 flex size-16 items-center justify-center rounded-2xl bg-primary/10 shadow-lg">
+          <div key={`view-forgot-${forgotPasswordStep1 ? 1 : forgotPasswordStep2 ? 2 : 3}`} className="auth-step-enter flex flex-col flex-1 overflow-hidden">
+            <DialogHeader className="px-4 sm:px-6 pt-6 pb-4">
+              <div className="mx-auto mb-4 flex size-14 sm:size-16 items-center justify-center rounded-2xl bg-primary/10 shadow-sm">
                 <span className="text-2xl">🔐</span>
               </div>
               <DialogTitle className="text-center">Reset Your Password</DialogTitle>
               <DialogDescription className="text-center">
                 {forgotPasswordStep1 && "We'll send a reset code to your email"}
-                {forgotPasswordStep2 && "Enter the code from your email"}
+                {forgotPasswordStep2 && "Enter the 6-digit code from your email"}
                 {forgotPasswordStep3 && "Create a strong new password"}
               </DialogDescription>
             </DialogHeader>
 
-            <div className="flex-1 overflow-y-auto px-4 sm:px-6 pb-4 sm:pb-6">
+            <div className="flex-1 overflow-y-auto px-4 sm:px-6 pb-6">
               {forgotPasswordStep1 && (
                 <div className="space-y-4">
                   <div className="space-y-2">
                     <Label htmlFor="forgot-email" className="text-sm font-medium">Email Address</Label>
                     <Input
                       id="forgot-email"
+                      name="forgotEmail"
                       type="email"
+                      dir="ltr"
+                      autoComplete="email"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
                       placeholder="you@email.com"
                       value={forgotEmail}
                       onChange={(e) => setForgotEmail(e.target.value)}
                       required
-                      className="bg-input-background"
+                      className="bg-input-background text-base md:text-sm"
                     />
                   </div>
                   {forgotPasswordError && (
-                    <div className="p-3 bg-destructive/10 border border-destructive/30 rounded-lg">
+                    <div className="p-3 bg-destructive/10 border border-destructive/30 rounded-lg" role="alert">
                       <p className="text-sm text-destructive">{forgotPasswordError}</p>
                     </div>
                   )}
@@ -637,26 +711,21 @@ export default function LoginModal({ open, onOpenChange, onSwitchToSignup, preFi
 
               {forgotPasswordStep2 && (
                 <div className="space-y-6">
-                  <div className="space-y-3">
-                    <Label htmlFor="forgot-otp" className="text-sm font-medium">Enter 6-Digit Code</Label>
+                  <div className="space-y-3 text-center">
+                    <Label className="text-sm font-medium block">Enter 6-Digit Code</Label>
                     <p className="text-xs text-muted-foreground">Check your email for the verification code</p>
-                    <Input
-                      id="forgot-otp"
-                      type="text"
-                      placeholder="• • • • • •"
+                    <OTPInput
                       value={forgotOTP}
-                      onChange={(e) => setForgotOTP(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                      maxLength={6}
-                      required
-                      className="bg-input-background text-center text-3xl font-bold tracking-[0.5rem] letter-spacing py-4"
+                      onChange={(val) => {
+                        setForgotOTP(val);
+                        setForgotPasswordError(null);
+                      }}
+                      isLoading={forgotPasswordLoading}
+                      error={forgotPasswordError || undefined}
+                      autoFocus={false}
                     />
                   </div>
-                  {forgotPasswordError && (
-                    <div className="p-3 bg-destructive/10 border border-destructive/30 rounded-lg">
-                      <p className="text-sm text-destructive">{forgotPasswordError}</p>
-                    </div>
-                  )}
-                  <div className="flex flex-col gap-3">
+                  <div className="flex flex-col gap-2">
                     <p className="text-xs text-center text-muted-foreground">
                       Didn't receive the code?
                     </p>
@@ -675,21 +744,31 @@ export default function LoginModal({ open, onOpenChange, onSwitchToSignup, preFi
               {forgotPasswordStep3 && (
                 <div className="space-y-4">
                   <div className="space-y-2">
-                    <Label htmlFor="new-password" className="text-sm font-medium">New Password</Label>
+                    <Label htmlFor="forgot-new-password" className="text-sm font-medium">New Password</Label>
                     <div className="relative">
                       <Input
-                        id="new-password"
+                        ref={forgotNewPasswordRef}
+                        id="forgot-new-password"
+                        name="newPassword"
                         type={showNewPassword ? 'text' : 'password'}
+                        dir="ltr"
+                        autoComplete="new-password"
+                        autoCorrect="off"
+                        autoCapitalize="none"
+                        spellCheck={false}
                         placeholder="••••••••••••"
                         value={newPassword}
                         onChange={(e) => setNewPassword(e.target.value)}
                         required
-                        className="bg-input-background pr-10"
+                        className="bg-input-background pr-10 text-base md:text-sm"
                       />
                       <button
                         type="button"
-                        onClick={() => setShowNewPassword(!showNewPassword)}
-                        className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground transition-colors"
+                        onPointerDown={(e) => e.preventDefault()}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => toggleVisibilityPreserveCaret(forgotNewPasswordRef, setShowNewPassword)}
+                        aria-label={showNewPassword ? 'Hide new password' : 'Show new password'}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 inline-flex size-8 items-center justify-center rounded-md text-muted-foreground hover:text-foreground transition-transform duration-100 active:scale-90"
                       >
                         {showNewPassword ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
                       </button>
@@ -697,21 +776,31 @@ export default function LoginModal({ open, onOpenChange, onSwitchToSignup, preFi
                   </div>
 
                   <div className="space-y-2">
-                    <Label htmlFor="confirm-password" className="text-sm font-medium">Confirm Password</Label>
+                    <Label htmlFor="forgot-confirm-password" className="text-sm font-medium">Confirm Password</Label>
                     <div className="relative">
                       <Input
-                        id="confirm-password"
+                        ref={forgotConfirmPasswordRef}
+                        id="forgot-confirm-password"
+                        name="confirmNewPassword"
                         type={showConfirmPassword ? 'text' : 'password'}
+                        dir="ltr"
+                        autoComplete="new-password"
+                        autoCorrect="off"
+                        autoCapitalize="none"
+                        spellCheck={false}
                         placeholder="••••••••••••"
                         value={confirmPassword}
                         onChange={(e) => setConfirmPassword(e.target.value)}
                         required
-                        className="bg-input-background pr-10"
+                        className="bg-input-background pr-10 text-base md:text-sm"
                       />
                       <button
                         type="button"
-                        onClick={() => setShowConfirmPassword(!showConfirmPassword)}
-                        className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground transition-colors"
+                        onPointerDown={(e) => e.preventDefault()}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => toggleVisibilityPreserveCaret(forgotConfirmPasswordRef, setShowConfirmPassword)}
+                        aria-label={showConfirmPassword ? 'Hide confirmation field' : 'Show confirmation field'}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 inline-flex size-8 items-center justify-center rounded-md text-muted-foreground hover:text-foreground transition-transform duration-100 active:scale-90"
                       >
                         {showConfirmPassword ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
                       </button>
@@ -829,7 +918,7 @@ export default function LoginModal({ open, onOpenChange, onSwitchToSignup, preFi
                 ← Back
               </Button>
               <Button
-                className="flex-1 active:scale-[0.98] transition-all duration-150"
+                className="flex-1 py-2.5 px-4 active:scale-[0.97] transition-all duration-150"
                 onClick={() => {
                   if (forgotPasswordStep1) {
                     handleForgotPasswordRequest();
@@ -853,13 +942,13 @@ export default function LoginModal({ open, onOpenChange, onSwitchToSignup, preFi
                     : 'Continue'}
               </Button>
             </div>
-          </>
+          </div>
         ) : (
           /* ── Credentials step ── */
-          <>
-            <DialogHeader className="px-4 sm:px-6 pt-4 sm:pt-6 pb-3 sm:pb-4">
+          <div key="view-login" className="auth-step-enter flex flex-col flex-1 overflow-hidden">
+            <DialogHeader className="px-4 sm:px-6 pt-6 pb-4">
               <BrandLogo size="lg" className="mx-auto mb-3 sm:mb-4 size-14 sm:size-16 shadow-lg" />
-              <div className="text-center text-sm font-medium text-muted-foreground mb-2">
+              <div className="text-center text-sm font-medium text-muted-foreground mb-1">
                 Step 1 of {totalSteps}
               </div>
               <DialogTitle className="text-center">Welcome Back</DialogTitle>
@@ -870,43 +959,77 @@ export default function LoginModal({ open, onOpenChange, onSwitchToSignup, preFi
 
             <form onSubmit={handleSubmit} className="flex flex-col flex-1 overflow-hidden">
               <div className="flex-1 overflow-y-auto px-4 sm:px-6">
-                <div className="space-y-3 sm:space-y-4 pb-4 sm:pb-6">
-                  {preFilledUsername && (
-                    <div className="rounded-lg border border-green-200 bg-green-50 p-3 mb-4">
-                      <p className="text-sm text-green-800">
-                        ✓ Registration successful! Please log in with your credentials.
+                <div className="space-y-4 pb-6">
+                  {resolvedPreFillEmail && (
+                    <div className="rounded-xl border border-emerald-200 bg-emerald-50 dark:border-emerald-900/60 dark:bg-emerald-950/30 p-3.5">
+                      <p className="text-sm text-emerald-900 dark:text-emerald-200 leading-relaxed">
+                        Registration submitted! Your account is pending staff approval. You can sign in below once approved.
                       </p>
                     </div>
                   )}
+
+                  {loginError && (
+                    <div
+                      role="alert"
+                      aria-live="polite"
+                      className="flex items-start gap-2 rounded-xl border border-destructive/30 bg-destructive/10 p-3 text-sm text-destructive"
+                    >
+                      <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+                      <span>{loginError}</span>
+                    </div>
+                  )}
+
                   <div className="space-y-2">
-                    <Label htmlFor="email">Email Address</Label>
+                    <Label htmlFor="login-email">Email Address</Label>
                     <Input
-                      id="email"
+                      id="login-email"
+                      name="email"
                       type="email"
+                      dir="ltr"
+                      autoComplete="email"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
                       placeholder="your.email@example.com"
                       value={email}
-                      onChange={(e) => setEmail(e.target.value)}
+                      onChange={(e) => {
+                        setEmail(e.target.value);
+                        if (loginError) setLoginError(null);
+                      }}
                       required
-                      className="bg-input-background"
+                      className="bg-input-background text-base md:text-sm"
                     />
                   </div>
 
                   <div className="space-y-2">
-                    <Label htmlFor="password">Password</Label>
+                    <Label htmlFor="login-password">Password</Label>
                     <div className="relative">
                       <Input
-                        id="password"
+                        key={`login-password-${formResetKey}`}
+                        ref={loginPasswordRef}
+                        id="login-password"
+                        name="password"
                         type={showPassword ? 'text' : 'password'}
+                        defaultValue=""
+                        onInput={() => {
+                          if (loginError) setLoginError(null);
+                        }}
+                        dir="ltr"
+                        autoComplete="current-password"
+                        autoCorrect="off"
+                        autoCapitalize="none"
+                        spellCheck={false}
                         placeholder="••••••••"
-                        value={password}
-                        onChange={(e) => setPassword(e.target.value)}
                         required
-                        className="bg-input-background pr-10"
+                        className="bg-input-background pr-10 text-base md:text-sm"
                       />
                       <button
                         type="button"
-                        onClick={() => setShowPassword(!showPassword)}
-                        className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                        onPointerDown={(e) => e.preventDefault()}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => toggleVisibilityPreserveCaret(loginPasswordRef, setShowPassword)}
+                        aria-label={showPassword ? 'Hide password' : 'Show password'}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 inline-flex size-8 items-center justify-center rounded-md text-muted-foreground hover:text-foreground transition-transform duration-100 active:scale-90"
                       >
                         {showPassword ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
                       </button>
@@ -915,8 +1038,8 @@ export default function LoginModal({ open, onOpenChange, onSwitchToSignup, preFi
                 </div>
               </div>
 
-              <div className="flex flex-col gap-2 border-t px-4 sm:px-6 py-3 sm:py-4 bg-muted/30">
-                <Button type="submit" className="w-full" disabled={loading}>
+              <div className="flex flex-col gap-3 border-t px-4 sm:px-6 py-4 bg-muted/30">
+                <Button type="submit" className="w-full py-2.5 px-4 active:scale-[0.97]" disabled={loading}>
                   {loading ? 'Signing in...' : 'Sign In'}
                 </Button>
                 <div className="space-y-2 text-center text-sm">
@@ -935,6 +1058,7 @@ export default function LoginModal({ open, onOpenChange, onSwitchToSignup, preFi
                       type="button"
                       onClick={() => {
                         resetState();
+                        onClearPreFill?.();
                         onOpenChange(false);
                         onSwitchToSignup?.();
                       }}
@@ -946,7 +1070,7 @@ export default function LoginModal({ open, onOpenChange, onSwitchToSignup, preFi
                 </div>
               </div>
             </form>
-          </>
+          </div>
         )}
       </DialogContent>
     </Dialog>

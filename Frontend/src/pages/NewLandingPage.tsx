@@ -211,7 +211,8 @@ export default function LandingPage() {
     programId?: string;
     tenantId?: string;
   }>({});
-  const [registeredUsername, setRegisteredUsername] = useState('');
+  const [registeredEmail, setRegisteredEmail] = useState('');
+  const loginHandoffTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [selectedProgram, setSelectedProgram] = useState<Program | null>(null);
   const [heroImgLoaded, setHeroImgLoaded] = useState(false);
   const heroRef = useRef<HTMLElement>(null);
@@ -350,26 +351,39 @@ export default function LandingPage() {
     }
   }, [selectedTenantId]);
 
+  // Clean up any pending registration → login modal handoff timer on unmount
+  useEffect(() => {
+    return () => {
+      if (loginHandoffTimerRef.current) {
+        clearTimeout(loginHandoffTimerRef.current);
+      }
+    };
+  }, []);
+
   /**
    * Handle registration completion callback
-   * Called after successful email verification from RegistrationModal
+   * Called after successful email verification & registration submit from RegistrationModal
    */
-  const handleRegistrationComplete = (username: string) => {
+  const handleRegistrationComplete = (email: string) => {
     logger.info('[LandingPage] Registration completed, transitioning to login', {
-      username,
+      email,
     });
 
-    // Store username for login modal pre-fill
-    setRegisteredUsername(username);
+    // Store email for login modal pre-fill
+    setRegisteredEmail(email);
 
-    // Close registration modal
+    // Close registration modal first so Radix Dialog portal & scroll-lock unmount cleanly
     setIsRegistrationModalOpen(false);
 
-    // Small delay to ensure modal closes smoothly before opening login
-    setTimeout(() => {
-      // Open login modal
+    if (loginHandoffTimerRef.current) {
+      clearTimeout(loginHandoffTimerRef.current);
+    }
+
+    // Wait for Dialog exit transition (200ms) + portal cleanup before opening LoginModal
+    loginHandoffTimerRef.current = setTimeout(() => {
+      loginHandoffTimerRef.current = null;
       setIsLoginModalOpen(true);
-    }, 300);
+    }, 320);
   };
 
   const fadeInUp = {
@@ -913,8 +927,12 @@ export default function LandingPage() {
       <LoginModal
         open={isLoginModalOpen}
         onOpenChange={setIsLoginModalOpen}
-        onSwitchToSignup={() => setIsRegistrationModalOpen(true)}
-        preFilledUsername={registeredUsername}
+        onSwitchToSignup={() => {
+          setRegisteredEmail('');
+          setIsRegistrationModalOpen(true);
+        }}
+        preFilledEmail={registeredEmail}
+        onClearPreFill={() => setRegisteredEmail('')}
       />
       <RegistrationModal 
         open={isRegistrationModalOpen} 

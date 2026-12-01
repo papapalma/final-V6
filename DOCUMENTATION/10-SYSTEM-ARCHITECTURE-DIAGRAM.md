@@ -111,9 +111,9 @@ flowchart TD
     %% =========================================================================
 
     subgraph Tier1 ["Tier 1: Client Layer (Role-Based Interfaces)"]
-        CLI_ADMIN["Admin Web Consoles<br/>(Super Admin & Local Admin)"]
-        CLI_STAFF["Staff Workspaces<br/>(Coordinator & Inventory Manager)"]
-        CLI_TRAINEE["Trainee Mobile & Web Client<br/>(Attendance & Learning Portal)"]
+        CLI_ADMIN["Admin Web Consoles<br/>(Super Admin, Local Admin & OCR Review)"]
+        CLI_STAFF["Staff Workspaces<br/>(Coordinator CV Audit & Inventory Manager)"]
+        CLI_TRAINEE["Trainee Mobile & Web Client<br/>(On-Device Face CV, Liveness & Portal)"]
         CLI_PUB["Public Portal & Scanner<br/>(Registration & Certificate QR)"]
     end
 
@@ -127,8 +127,8 @@ flowchart TD
     end
 
     subgraph Tier3 ["Tier 3: Core Application Services Layer"]
-        SVC_ADMIN["Platform & Tenant Service<br/>(Tenants, Users, Programs & Audits)"]
-        SVC_ATT["Attendance & Geofencing Service<br/>(Selfies, GPS Radius & Staff Audits)"]
+        SVC_ADMIN["Platform, Tenant & OCR Service<br/>(Tenants, Requirements OCR & Audits)"]
+        SVC_ATT["Attendance, Geofence & CV Service<br/>(Selfies, Advisory CV Scores & GPS)"]
         SVC_INV["Inventory & Equipment Service<br/>(Catalog, QR Slips & Return Audits)"]
         SVC_CERT["Certificate & Verification Engine<br/>(Eligibility, PDFs & QR Verification)"]
     end
@@ -207,9 +207,9 @@ skinparam roundCorner 8
 title BMDC 1.1 - System Architecture Diagram (Multi-Role Support)
 
 package "Tier 1: Client Layer (Role-Based Interfaces)" {
-    [Admin Web Consoles\n(Super Admin & Local Admin)] as CLI_ADMIN #E0F2FE
-    [Staff Workspaces\n(Coordinator & Inventory Manager)] as CLI_STAFF #E0F2FE
-    [Trainee Mobile & Web Client\n(Attendance & Learning Portal)] as CLI_TRAINEE #E0F2FE
+    [Admin Web Consoles\n(Super Admin, Local Admin & OCR Review)] as CLI_ADMIN #E0F2FE
+    [Staff Workspaces\n(Coordinator CV Audit & Inventory Manager)] as CLI_STAFF #E0F2FE
+    [Trainee Mobile & Web Client\n(On-Device Face CV, Liveness & Portal)] as CLI_TRAINEE #E0F2FE
     [Public Portal & Scanner\n(Registration & Certificate QR)] as CLI_PUB #E0F2FE
 }
 
@@ -223,8 +223,8 @@ package "Tier 2: Edge & Security Layer" {
 }
 
 package "Tier 3: Core Application Services Layer" {
-    [Platform & Tenant Service\n(Tenants, Users, Programs & Audits)] as SVC_ADMIN #F0FDF4
-    [Attendance & Geofencing Service\n(Selfies, GPS Radius & Staff Audits)] as SVC_ATT #F0FDF4
+    [Platform, Tenant & OCR Service\n(Tenants, Requirements OCR & Audits)] as SVC_ADMIN #F0FDF4
+    [Attendance, Geofence & CV Service\n(Selfies, Advisory CV Scores & GPS)] as SVC_ATT #F0FDF4
     [Inventory & Equipment Service\n(Catalog, QR Slips & Return Audits)] as SVC_INV #F0FDF4
     [Certificate & Verification Engine\n(Eligibility, PDFs & QR Verification)] as SVC_CERT #F0FDF4
 }

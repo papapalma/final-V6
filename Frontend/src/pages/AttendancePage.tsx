@@ -8,17 +8,18 @@
  * - Manual status override support for both recorded and "No Record" trainees
  */
 
-import { useState, useEffect, useMemo, useCallback } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
 import DashboardLayout from '../components/DashboardLayout';
 import { Card, CardContent, CardHeader, CardTitle } from '../components/ui/card';
 import { Badge } from '../components/ui/badge';
 import { Button } from '../components/ui/button';
 import { Skeleton } from '../components/ui/skeleton';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../components/ui/tabs';
+import { NotificationBadge, formatBadgeAriaLabel } from '../components/ui/notification-badge';
 import {
   ChevronLeft, ChevronRight, TrendingUp, CheckCircle2,
-  Calendar, Clock, X, Zap, BellRing, Loader2,
+  Calendar, Clock, X, Zap, BellRing, Loader2, ShieldAlert,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import programService from '../services/programService';
@@ -26,7 +27,9 @@ import sessionService, { ProgramSession } from '../services/sessionService';
 import attendanceService from '../services/attendanceService';
 import notificationService from '../services/notificationService';
 import { useAuth } from '../contexts/AuthContext';
+import { useReviewAlerts } from '../contexts/ReviewAlertsContext';
 import AttendanceDetailModal from '../components/attendance/AttendanceDetailModal';
+import { CvAdvisoryBadge, extractCvVerification } from '../components/attendance/CvAdvisoryBadge';
 import AttendanceSetupWizard from '../components/attendance/AttendanceSetupWizard';
 import ScheduleFormModal from '../components/attendance/ScheduleFormModal';
 import ScheduleOverrideModal from '../components/attendance/ScheduleOverrideModal';
@@ -81,10 +84,14 @@ function isToday(date: Date): boolean {
 
 export default function AttendancePage() {
   const { id: programId } = useParams<{ id: string }>();
+  const [searchParams] = useSearchParams();
   const navigate = useNavigate();
   const { isAuthReady, hasPermission, user } = useAuth();
+  const { cvByProgram, cvByProgramDate, unreviewedAttendanceIds, refreshAlerts } = useReviewAlerts();
 
   const [program, setProgram] = useState<any>(null);
+  const [activeTab, setActiveTab] = useState<string>('calendar');
+  const [reviewOnlyFilter, setReviewOnlyFilter] = useState<boolean>(false);
   const [displayMonth, setDisplayMonth] = useState<Date>(new Date());
   const [selectedDate, setSelectedDate] = useState<string | null>(formatDateKey(new Date()));
   const [dashboard, setDashboard] = useState<AdminDashboardData | null>(null);
@@ -104,6 +111,75 @@ export default function AttendancePage() {
   const [dayModalOpen, setDayModalOpen] = useState(false);
   const [dayModalDate, setDayModalDate] = useState<string | null>(null);
   const [sendingReminder, setSendingReminder] = useState(false);
+
+  const handledDeepLinkSearchRef = useRef<string | null>(null);
+  const pendingDeepLinkRecordIdRef = useRef<string | null>(null);
+  const autoJumpedReviewDateRef = useRef<boolean>(false);
+
+  const programCvAlertCount = programId ? (cvByProgram[programId] ?? 0) : 0;
+  const programDateAlerts = useMemo(
+    () => (programId ? (cvByProgramDate[programId] ?? {}) : {}),
+    [programId, cvByProgramDate]
+  );
+  const alertDatesDescending = useMemo(
+    () =>
+      Object.entries(programDateAlerts)
+        .filter(([, count]) => count > 0)
+        .map(([dateKey]) => dateKey)
+        .sort((a, b) => b.localeCompare(a)),
+    [programDateAlerts]
+  );
+
+  // Deep-link synchronization (?date=YYYY-MM-DD&recordId=...&filter=review&tab=records)
+  const searchKey = searchParams.toString();
+  useEffect(() => {
+    if (!searchKey || handledDeepLinkSearchRef.current === searchKey) return;
+    handledDeepLinkSearchRef.current = searchKey;
+
+    const dateParam = searchParams.get('date');
+    const recordIdParam = searchParams.get('recordId');
+    const filterParam = searchParams.get('filter');
+    const tabParam = searchParams.get('tab');
+
+    if (dateParam && /^\d{4}-\d{2}-\d{2}$/.test(dateParam)) {
+      setSelectedDate(dateParam);
+      const parsed = new Date(`${dateParam}T00:00:00`);
+      if (!Number.isNaN(parsed.getTime())) {
+        setDisplayMonth(new Date(parsed.getFullYear(), parsed.getMonth(), 1));
+      }
+      autoJumpedReviewDateRef.current = true;
+    }
+
+    if (filterParam === 'review') {
+      setReviewOnlyFilter(true);
+      setActiveTab('records');
+    } else if (tabParam === 'records' || tabParam === 'schedules' || tabParam === 'calendar') {
+      setActiveTab(tabParam);
+    } else if (recordIdParam) {
+      setActiveTab('records');
+    }
+
+    if (recordIdParam) {
+      pendingDeepLinkRecordIdRef.current = recordIdParam;
+    }
+  }, [searchKey, searchParams]);
+
+  // If navigated with ?filter=review without an explicit ?date, auto-jump to latest date with CV alerts
+  useEffect(() => {
+    if (!reviewOnlyFilter || autoJumpedReviewDateRef.current) return;
+    if (alertDatesDescending.length === 0) return;
+    if (selectedDate && (programDateAlerts[selectedDate] ?? 0) > 0) {
+      autoJumpedReviewDateRef.current = true;
+      return;
+    }
+    const latestAlertDate = alertDatesDescending[0];
+    autoJumpedReviewDateRef.current = true;
+    setSelectedDate(latestAlertDate);
+    const parsed = new Date(`${latestAlertDate}T00:00:00`);
+    if (!Number.isNaN(parsed.getTime())) {
+      setDisplayMonth(new Date(parsed.getFullYear(), parsed.getMonth(), 1));
+    }
+  }, [reviewOnlyFilter, alertDatesDescending, selectedDate, programDateAlerts]);
 
   const canOverride = user?.role === 'local_admin' || user?.role === 'staff_training_coordinator';
   const isLocalAdmin = user?.role === 'local_admin';
@@ -224,11 +300,48 @@ export default function AttendancePage() {
     [schedules]
   );
 
-  const openModal = (record: AttendanceRecord | null, trainee: any) => {
+  const openModal = useCallback((record: AttendanceRecord | null, trainee: any) => {
     setModalRecord(record);
     setModalTrainee(trainee);
     setModalOpen(true);
-  };
+  }, []);
+
+  // Auto-open the target trainee modal once when deep-linked with ?recordId=...
+  useEffect(() => {
+    const targetId = pendingDeepLinkRecordIdRef.current;
+    if (!targetId || dayLoading || !dayData?.records) return;
+    const matched = dayData.records.find((r) => r.id === targetId);
+    if (matched) {
+      pendingDeepLinkRecordIdRef.current = null;
+      openModal(matched, matched.trainee);
+    }
+  }, [dayData, dayLoading, openModal]);
+
+  const isRecordUnreviewedCv = useCallback(
+    (r: AttendanceRecord): boolean => {
+      const cv = extractCvVerification(r);
+      if (cv?.staff_review) return false;
+      if (unreviewedAttendanceIds.has(r.id)) return true;
+      return Boolean(
+        cv && (cv.overall_status === 'flagged' || cv.overall_status === 'needs_review')
+      );
+    },
+    [unreviewedAttendanceIds]
+  );
+
+  // Per-session CV check so an Afternoon-only CV flag does not highlight the Morning card
+  const isSessionUnreviewedCv = useCallback(
+    (r: AttendanceRecord, session: 'morning' | 'afternoon'): boolean => {
+      const cv = extractCvVerification(r);
+      if (!cv || cv.staff_review) return false;
+      const sessionCv = session === 'morning' ? cv.morning : cv.afternoon;
+      if (sessionCv) {
+        return sessionCv.status === 'flagged' || sessionCv.status === 'needs_review';
+      }
+      return false;
+    },
+    []
+  );
 
   const goToPrevMonth = () => {
     const d = new Date(displayMonth);
@@ -249,8 +362,22 @@ export default function AttendancePage() {
   const today = new Date();
 
   const allDayRecords = dayData?.records ?? [];
-  const morningRecords = allDayRecords.filter((r) => r.morning_time_in || r.check_in_time || r.status === 'present' || r.status === 'late' || r.status === 'excused' || r.status === 'absent');
-  const afternoonRecords = allDayRecords.filter((r) => r.afternoon_time_out || r.check_out_time);
+  const dayUnreviewedCount = allDayRecords.filter(isRecordUnreviewedCv).length;
+  // Morning includes records with a morning punch OR manual-only status without an afternoon-only punch
+  const morningRecordsAll = allDayRecords.filter(
+    (r) =>
+      Boolean(r.morning_time_in || r.check_in_time) ||
+      (!r.afternoon_time_out &&
+        !r.check_out_time &&
+        (r.status === 'present' || r.status === 'late' || r.status === 'excused' || r.status === 'absent'))
+  );
+  const afternoonRecordsAll = allDayRecords.filter((r) => Boolean(r.afternoon_time_out || r.check_out_time));
+  const morningRecords = reviewOnlyFilter
+    ? morningRecordsAll.filter((r) => isSessionUnreviewedCv(r, 'morning'))
+    : morningRecordsAll;
+  const afternoonRecords = reviewOnlyFilter
+    ? afternoonRecordsAll.filter((r) => isSessionUnreviewedCv(r, 'afternoon'))
+    : afternoonRecordsAll;
   const noRecordTrainees = dayData?.noRecord ?? [];
 
   const summaryRate = dashboard?.summaryCards?.attendanceRate ?? 0;
@@ -357,10 +484,27 @@ export default function AttendancePage() {
           </div>
 
           {/* Tabs */}
-          <Tabs defaultValue="calendar" className="flex-1 flex flex-col min-h-0 space-y-3">
+          <Tabs value={activeTab} onValueChange={setActiveTab} className="flex-1 flex flex-col min-h-0 space-y-3">
             <TabsList className="grid w-full grid-cols-3 h-10">
               <TabsTrigger value="calendar" className="text-xs sm:text-sm">Calendar</TabsTrigger>
-              <TabsTrigger value="records" className="text-xs sm:text-sm">Records</TabsTrigger>
+              <TabsTrigger
+                value="records"
+                className="text-xs sm:text-sm gap-1.5"
+                aria-label={
+                  programCvAlertCount > 0
+                    ? formatBadgeAriaLabel('Records', programCvAlertCount, 'CV review needed', 'CV reviews needed')
+                    : undefined
+                }
+              >
+                <span>Records</span>
+                <NotificationBadge
+                  variant="count"
+                  count={programCvAlertCount}
+                  size="sm"
+                  position="inline"
+                  ringClassName="ring-muted"
+                />
+              </TabsTrigger>
               <TabsTrigger value="schedules" className="text-xs sm:text-sm">Schedules</TabsTrigger>
             </TabsList>
 
@@ -415,6 +559,7 @@ export default function AttendancePage() {
                               const dateKey = day.dateKey;
                               const trend = trendMap.get(dateKey);
                               const hasSession = sessionDateSet.has(dateKey);
+                              const dateAlertCount = programDateAlerts[dateKey] ?? 0;
                               const isSelected = selectedDate === dateKey;
                               const isTodayDate = isToday(day.date);
                               const isFuture = !isPastOrToday(day.date);
@@ -432,14 +577,32 @@ export default function AttendancePage() {
                                       }
                                     }}
                                     disabled={isFuture}
+                                    aria-label={
+                                      dateAlertCount > 0
+                                        ? formatBadgeAriaLabel(
+                                            dateKey,
+                                            dateAlertCount,
+                                            'CV review needed',
+                                            'CV reviews needed'
+                                          )
+                                        : undefined
+                                    }
                                     className={[
-                                      'w-full min-h-[56px] p-1.5 rounded-lg border flex flex-col items-center justify-center text-xs transition-colors',
+                                      'relative w-full min-h-[56px] p-1.5 rounded-lg border flex flex-col items-center justify-center text-xs transition-colors',
                                       isSelected ? 'ring-2 ring-primary ring-offset-1 bg-primary/10 border-primary' : 'border-border',
-                                      isTodayDate && !isSelected ? 'border-primary bg-primary/5' : '',
+                                      dateAlertCount > 0 && !isSelected ? 'border-red-300 bg-red-50/30 dark:border-red-900/70 dark:bg-red-950/20' : '',
+                                      isTodayDate && !isSelected && dateAlertCount === 0 ? 'border-primary bg-primary/5' : '',
                                       isFuture ? 'opacity-35 cursor-not-allowed bg-muted/20' : 'hover:bg-muted/50 cursor-pointer',
                                       isWeekendDay ? 'bg-muted/10' : '',
                                     ].join(' ')}
                                   >
+                                    <NotificationBadge
+                                      variant="count"
+                                      count={dateAlertCount}
+                                      size="sm"
+                                      position="corner"
+                                      ringClassName="ring-card"
+                                    />
                                     <span className={`text-xs font-medium ${isTodayDate ? 'text-primary font-bold' : ''}`}>
                                       {day.date.getDate()}
                                     </span>
@@ -501,7 +664,7 @@ export default function AttendancePage() {
 
             {/* TAB 2: RECORDS */}
             <TabsContent value="records" className="flex-1 overflow-auto m-0 space-y-4">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <Calendar className="size-4 text-primary" />
                   <span className="text-sm font-semibold">
@@ -513,10 +676,67 @@ export default function AttendancePage() {
                     }) || 'Select a date'}
                   </span>
                 </div>
-                {!dayData?.session_id && !dayLoading && (
-                  <Badge variant="outline" className="text-xs">No session scheduled</Badge>
-                )}
+                <div className="flex items-center gap-2 flex-wrap">
+                  {(programCvAlertCount > 0 || dayUnreviewedCount > 0 || reviewOnlyFilter) && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={reviewOnlyFilter ? 'destructive' : 'outline'}
+                      onClick={() => setReviewOnlyFilter((prev) => !prev)}
+                      className={`gap-1.5 py-1.5 px-3 text-xs h-8 ${
+                        !reviewOnlyFilter && (dayUnreviewedCount > 0 || programCvAlertCount > 0)
+                          ? 'border-red-300 text-red-700 hover:bg-red-50 dark:border-red-900/70 dark:text-red-300 dark:hover:bg-red-950/30'
+                          : ''
+                      }`}
+                    >
+                      <ShieldAlert className="size-3.5" />
+                      <span>Needs CV Review</span>
+                      <NotificationBadge
+                        variant="count"
+                        count={dayUnreviewedCount || programCvAlertCount}
+                        size="sm"
+                        position="inline"
+                        ringClassName={reviewOnlyFilter ? 'ring-destructive' : 'ring-background'}
+                      />
+                    </Button>
+                  )}
+                  {!dayData?.session_id && !dayLoading && (
+                    <Badge variant="outline" className="text-xs">No session scheduled</Badge>
+                  )}
+                </div>
               </div>
+
+              {alertDatesDescending.length > 0 && dayUnreviewedCount === 0 && (
+                <div className="flex flex-wrap items-center gap-2 rounded-lg border border-red-200 bg-red-50/40 dark:border-red-900/60 dark:bg-red-950/20 py-2 px-3 text-xs">
+                  <ShieldAlert className="size-3.5 text-red-600 dark:text-red-400 shrink-0" />
+                  <span className="text-foreground font-medium">Unreviewed CV alerts on:</span>
+                  {alertDatesDescending.slice(0, 5).map((dateKey) => (
+                    <Button
+                      key={dateKey}
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => {
+                        setSelectedDate(dateKey);
+                        const parsed = new Date(`${dateKey}T00:00:00`);
+                        if (!Number.isNaN(parsed.getTime())) {
+                          setDisplayMonth(new Date(parsed.getFullYear(), parsed.getMonth(), 1));
+                        }
+                      }}
+                      className="h-7 gap-1.5 py-1 px-2.5 text-xs border-red-200 dark:border-red-900/60"
+                    >
+                      <span>{dateKey}</span>
+                      <NotificationBadge
+                        variant="count"
+                        count={programDateAlerts[dateKey] ?? 0}
+                        size="sm"
+                        position="inline"
+                        ringClassName="ring-background"
+                      />
+                    </Button>
+                  ))}
+                </div>
+              )}
 
               {dayLoading ? (
                 <div className="grid gap-3">
@@ -526,65 +746,99 @@ export default function AttendancePage() {
                 </div>
               ) : (
                 <>
-                  <div>
-                    <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground mt-4 mb-2 flex items-center gap-1.5">
-                      <span>🌅</span> Recorded Attendance ({morningRecords.length})
-                    </h3>
-                    {morningRecords.length === 0 ? (
-                      <p className="text-xs text-muted-foreground py-2">No attendance recorded for this date yet.</p>
-                    ) : (
-                      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                        {morningRecords.map((r) => {
-                          const t = r.trainee as any;
-                          return (
-                            <button
-                              key={r.id}
-                              type="button"
-                              onClick={() => openModal(r, t)}
-                              className="text-left rounded-xl border p-3 hover:shadow-sm hover:border-primary/50 transition-all bg-card cursor-pointer"
-                            >
-                              <div className="flex items-center gap-3">
-                                {t?.photo_path ? (
-                                  <img
-                                    src={getFileUrl(t.photo_path)}
-                                    alt=""
-                                    className="size-9 rounded-full object-cover"
-                                    onError={(e) => {
-                                      e.currentTarget.style.display = 'none';
-                                      const next = e.currentTarget.nextElementSibling as HTMLElement | null;
-                                      if (next) next.style.display = 'flex';
-                                    }}
-                                  />
-                                ) : null}
-                                <div className={`size-9 rounded-full bg-muted flex items-center justify-center text-xs font-bold ${t?.photo_path ? 'hidden' : ''}`}>
-                                  {t?.first_name?.[0]}
-                                  {t?.last_name?.[0]}
-                                </div>
-                                <div className="flex-1 min-w-0">
-                                  <p className="text-sm font-medium truncate">
-                                    {t?.first_name} {t?.last_name}
-                                  </p>
-                                  <span className={`inline-block text-[11px] font-medium py-0.5 px-2 rounded-full capitalize mt-0.5 ${STATUS_BADGE[r.status] ?? 'bg-muted text-muted-foreground'}`}>
-                                    {r.status}
-                                  </span>
-                                </div>
-                                <div className="text-right text-xs shrink-0">
-                                  <p className="text-muted-foreground">
-                                    {formatTime(r.morning_time_in ?? r.afternoon_time_out ?? r.check_in_time)}
-                                  </p>
-                                  {r.late_duration_minutes ? (
-                                    <p className="text-amber-600 dark:text-amber-400 font-medium">
-                                      Late {r.late_duration_minutes}m
+                  {(!reviewOnlyFilter || morningRecords.length > 0 || afternoonRecords.length === 0) && (
+                    <div>
+                      <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground mt-4 mb-2 flex items-center gap-1.5">
+                        <span>🌅</span> Morning Time-In ({morningRecords.length})
+                      </h3>
+                      {morningRecords.length === 0 ? (
+                        <p className="text-xs text-muted-foreground py-2">
+                          {reviewOnlyFilter
+                            ? 'No attendance selfies need CV review for this date.'
+                            : 'No morning attendance recorded for this date yet.'}
+                        </p>
+                      ) : (
+                        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                          {morningRecords.map((r) => {
+                            const t = r.trainee as any;
+                            const needsCvAttention = isSessionUnreviewedCv(r, 'morning');
+                            const morningDisplayStatus = r.morning_status ?? r.status;
+                            return (
+                              <button
+                                key={r.id}
+                                type="button"
+                                onClick={() => openModal(r, t)}
+                                className={`relative text-left rounded-xl border p-3 hover:shadow-sm transition-all cursor-pointer ${
+                                  needsCvAttention
+                                    ? 'border-red-300 bg-red-50/30 hover:border-red-400 dark:border-red-900/70 dark:bg-red-950/20'
+                                    : 'bg-card hover:border-primary/50'
+                                }`}
+                              >
+                                <div className="flex items-center gap-3">
+                                  <div className="relative shrink-0">
+                                    {t?.photo_path ? (
+                                      <img
+                                        src={getFileUrl(t.photo_path)}
+                                        alt=""
+                                        className="size-9 rounded-full object-cover"
+                                        onError={(e) => {
+                                          e.currentTarget.style.display = 'none';
+                                          const next = e.currentTarget.nextElementSibling as HTMLElement | null;
+                                          if (next) next.style.display = 'flex';
+                                        }}
+                                      />
+                                    ) : null}
+                                    <div className={`size-9 rounded-full bg-muted flex items-center justify-center text-xs font-bold ${t?.photo_path ? 'hidden' : ''}`}>
+                                      {t?.first_name?.[0]}
+                                      {t?.last_name?.[0]}
+                                    </div>
+                                    <NotificationBadge
+                                      variant="dot"
+                                      show={needsCvAttention}
+                                      position="corner"
+                                      ringClassName="ring-card"
+                                      ariaLabel={needsCvAttention ? 'Needs CV review' : undefined}
+                                    />
+                                  </div>
+                                  <div className="flex-1 min-w-0">
+                                    <p className="text-sm font-medium truncate">
+                                      {t?.first_name} {t?.last_name}
                                     </p>
-                                  ) : null}
+                                    <div className="flex items-center gap-1.5 flex-wrap mt-0.5">
+                                      <span className={`inline-block text-[11px] font-medium py-0.5 px-2 rounded-full capitalize ${STATUS_BADGE[morningDisplayStatus] ?? 'bg-muted text-muted-foreground'}`}>
+                                        {morningDisplayStatus}
+                                      </span>
+                                      {(() => {
+                                        const cv = extractCvVerification(r);
+                                        const amCv = cv?.morning;
+                                        return amCv ? (
+                                          <CvAdvisoryBadge
+                                            status={amCv.status}
+                                            similarityScore={amCv.similarity_score}
+                                            compact
+                                          />
+                                        ) : null;
+                                      })()}
+                                    </div>
+                                  </div>
+                                  <div className="text-right text-xs shrink-0">
+                                    <p className="text-muted-foreground">
+                                      {formatTime(r.morning_time_in ?? r.check_in_time)}
+                                    </p>
+                                    {r.late_duration_minutes ? (
+                                      <p className="text-amber-600 dark:text-amber-400 font-medium">
+                                        Late {r.late_duration_minutes}m
+                                      </p>
+                                    ) : null}
+                                  </div>
                                 </div>
-                              </div>
-                            </button>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   {afternoonRecords.length > 0 && (
                     <div>
@@ -594,25 +848,64 @@ export default function AttendancePage() {
                       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
                         {afternoonRecords.map((r) => {
                           const t = r.trainee as any;
+                          const needsCvAttention = isSessionUnreviewedCv(r, 'afternoon');
                           return (
                             <button
                               key={`pm-${r.id}`}
                               type="button"
                               onClick={() => openModal(r, t)}
-                              className="text-left rounded-xl border p-3 hover:shadow-sm hover:border-primary/50 transition-all bg-card cursor-pointer"
+                              className={`relative text-left rounded-xl border p-3 hover:shadow-sm transition-all cursor-pointer ${
+                                needsCvAttention
+                                  ? 'border-red-300 bg-red-50/30 hover:border-red-400 dark:border-red-900/70 dark:bg-red-950/20'
+                                  : 'bg-card hover:border-primary/50'
+                              }`}
                             >
                               <div className="flex items-center gap-3">
-                                <div className="size-9 rounded-full bg-muted flex items-center justify-center text-xs font-bold">
-                                  {t?.first_name?.[0]}
-                                  {t?.last_name?.[0]}
+                                <div className="relative shrink-0">
+                                  {t?.photo_path ? (
+                                    <img
+                                      src={getFileUrl(t.photo_path)}
+                                      alt=""
+                                      className="size-9 rounded-full object-cover"
+                                      onError={(e) => {
+                                        e.currentTarget.style.display = 'none';
+                                        const next = e.currentTarget.nextElementSibling as HTMLElement | null;
+                                        if (next) next.style.display = 'flex';
+                                      }}
+                                    />
+                                  ) : null}
+                                  <div className={`size-9 rounded-full bg-muted flex items-center justify-center text-xs font-bold ${t?.photo_path ? 'hidden' : ''}`}>
+                                    {t?.first_name?.[0]}
+                                    {t?.last_name?.[0]}
+                                  </div>
+                                  <NotificationBadge
+                                    variant="dot"
+                                    show={needsCvAttention}
+                                    position="corner"
+                                    ringClassName="ring-card"
+                                    ariaLabel={needsCvAttention ? 'Needs CV review' : undefined}
+                                  />
                                 </div>
                                 <div className="flex-1 min-w-0">
                                   <p className="text-sm font-medium truncate">
                                     {t?.first_name} {t?.last_name}
                                   </p>
-                                  <span className={`inline-block text-[11px] font-medium py-0.5 px-2 rounded-full capitalize mt-0.5 ${STATUS_BADGE[r.afternoon_status ?? r.status] ?? 'bg-muted text-muted-foreground'}`}>
-                                    {r.afternoon_status ?? r.status}
-                                  </span>
+                                  <div className="flex items-center gap-1.5 flex-wrap mt-0.5">
+                                    <span className={`inline-block text-[11px] font-medium py-0.5 px-2 rounded-full capitalize ${STATUS_BADGE[r.afternoon_status ?? r.status] ?? 'bg-muted text-muted-foreground'}`}>
+                                      {r.afternoon_status ?? r.status}
+                                    </span>
+                                    {(() => {
+                                      const cv = extractCvVerification(r);
+                                      const pmCv = cv?.afternoon;
+                                      return pmCv ? (
+                                        <CvAdvisoryBadge
+                                          status={pmCv.status}
+                                          similarityScore={pmCv.similarity_score}
+                                          compact
+                                        />
+                                      ) : null;
+                                    })()}
+                                  </div>
                                 </div>
                                 <div className="text-right text-xs">
                                   <p className="text-muted-foreground">
@@ -776,6 +1069,7 @@ export default function AttendancePage() {
         onStatusUpdated={() => {
           if (selectedDate) loadDayAttendance(selectedDate);
           loadOverview();
+          void refreshAlerts();
         }}
       />
 
@@ -891,6 +1185,8 @@ export default function AttendancePage() {
                         .map((r: any, idx: number) => {
                           const t = r.isNoRecord ? r : r.trainee;
                           const status = r.isNoRecord ? 'no-record' : r.status;
+                          const cv = r.isNoRecord ? null : extractCvVerification(r);
+                          const needsCvAttention = !r.isNoRecord && isRecordUnreviewedCv(r);
                           return (
                             <button
                               key={r.id || idx}
@@ -899,16 +1195,45 @@ export default function AttendancePage() {
                                 openModal(r.isNoRecord ? null : r, t);
                                 setDayModalOpen(false);
                               }}
-                              className="w-full flex items-center gap-3 p-2.5 rounded-lg hover:bg-muted/50 transition-colors text-left cursor-pointer"
+                              className={`w-full flex items-center gap-3 p-2.5 rounded-lg transition-colors text-left cursor-pointer ${
+                                needsCvAttention
+                                  ? 'bg-red-50/40 hover:bg-red-50/70 border border-red-200 dark:bg-red-950/20 dark:border-red-900/60'
+                                  : 'hover:bg-muted/50'
+                              }`}
                             >
-                              <div className="size-9 rounded-full bg-muted flex items-center justify-center text-xs font-bold shrink-0">
-                                {t?.first_name?.[0]}
-                                {t?.last_name?.[0]}
+                              <div className="relative shrink-0">
+                                {t?.photo_path ? (
+                                  <img
+                                    src={getFileUrl(t.photo_path)}
+                                    alt=""
+                                    className="size-9 rounded-full object-cover"
+                                    onError={(e) => {
+                                      e.currentTarget.style.display = 'none';
+                                      const next = e.currentTarget.nextElementSibling as HTMLElement | null;
+                                      if (next) next.style.display = 'flex';
+                                    }}
+                                  />
+                                ) : null}
+                                <div className={`size-9 rounded-full bg-muted flex items-center justify-center text-xs font-bold ${t?.photo_path ? 'hidden' : ''}`}>
+                                  {t?.first_name?.[0]}
+                                  {t?.last_name?.[0]}
+                                </div>
+                                <NotificationBadge
+                                  variant="dot"
+                                  show={needsCvAttention}
+                                  position="corner"
+                                  ringClassName="ring-card"
+                                />
                               </div>
                               <div className="flex-1 min-w-0">
-                                <p className="text-sm font-medium truncate">
-                                  {t?.first_name} {t?.last_name}
-                                </p>
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <p className="text-sm font-medium truncate">
+                                    {t?.first_name} {t?.last_name}
+                                  </p>
+                                  {cv && (
+                                    <CvAdvisoryBadge status={cv.overall_status} compact />
+                                  )}
+                                </div>
                                 <p className="text-xs text-muted-foreground">
                                   {r.isNoRecord
                                     ? dayData?.session_id

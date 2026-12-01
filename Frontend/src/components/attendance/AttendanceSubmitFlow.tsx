@@ -25,6 +25,7 @@ import type {
   AttendanceWindowStatus,
   AttendanceRecord,
 } from '../../services/attendanceService';
+import type { SessionCvVerification } from '../../types/advisory';
 import {
   MAX_GPS_ACCURACY_M,
   formatGpsDistance,
@@ -109,6 +110,7 @@ export default function AttendanceSubmitFlow({
   const fallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const captureSessionRef = useRef(0);
   const bestCoordsRef = useRef<GpsCoords | null>(null);
+  const submittingRef = useRef(false);
 
   const sessionLabel = windowStatus?.session_label ?? 'morning';
 
@@ -319,7 +321,9 @@ export default function AttendanceSubmitFlow({
   }, [windowStatus]);
 
   // ── Camera captured a blob ────────────────────────────────────────────────
-  const handleCapture = useCallback(async (blob: Blob) => {
+  const handleCapture = useCallback(async (blob: Blob, cvVerification?: SessionCvVerification | null) => {
+    if (submittingRef.current) return;
+
     const gps = bestCoordsRef.current;
     if (
       !gps ||
@@ -332,6 +336,7 @@ export default function AttendanceSubmitFlow({
       return;
     }
 
+    submittingRef.current = true;
     stopGpsWatch();
     setFlowState('submitting');
 
@@ -347,6 +352,9 @@ export default function AttendanceSubmitFlow({
       fd.append('gps_lat', String(gps.latitude));
       fd.append('gps_lng', String(gps.longitude));
       fd.append('gps_accuracy', String(gps.accuracy));
+      if (cvVerification) {
+        fd.append('cv_verification', JSON.stringify(cvVerification));
+      }
       if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
         fd.append('idempotency_key', crypto.randomUUID());
       }
@@ -362,11 +370,15 @@ export default function AttendanceSubmitFlow({
       setFlowState('success');
     } catch (err: unknown) {
       const msg =
+        (err as any)?.response?.data?.error ??
+        (err as any)?.response?.data?.message ??
         (err as any)?.message ??
         (err as any)?.error ??
         'Failed to submit attendance. Please try again.';
       toast.error(msg);
       setFlowState('idle');
+    } finally {
+      submittingRef.current = false;
     }
   }, [sessionLabel, stopGpsWatch]);
 
@@ -403,12 +415,13 @@ export default function AttendanceSubmitFlow({
       {/* Render the trigger (e.g. the calendar's Take Attendance button) */}
       {children(triggerAttendance)}
 
-      {/* Camera modal with live pre-warmed GPS indicator & required gate */}
+      {/* Camera modal with live pre-warmed GPS indicator & advisory CV check */}
       <CameraModal
         isOpen={flowState === 'capturing'}
         sessionLabel={sessionLabel}
         gpsState={gpsState}
         onRetryGps={startGpsCapture}
+        cvConfig={windowStatus?.cv_face_verification ?? null}
         onCapture={handleCapture}
         onClose={handleCameraClose}
       />

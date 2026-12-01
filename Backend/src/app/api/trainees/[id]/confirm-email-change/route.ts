@@ -32,6 +32,7 @@ import { validateOTP, markOTPAsVerified } from '@/services/otpService';
 import { supabaseAdmin } from '@/lib/supabase-admin';
 import { logger } from '@/utils/logger';
 import { requireTenantContext } from '@/middleware/tenantContext';
+import { isRateLimitDisabled } from '@/utils/rateLimit';
 
 interface ConfirmEmailChangeRequest { newEmail: string;
   code: string; }
@@ -92,7 +93,7 @@ const validationResult = await validateOTP(normalizedEmail, code, 'email_change'
 
   // Return 429 if locked out
 
-if (remainingAttempts === 0) { return NextResponse.json(
+if (!isRateLimitDisabled() && remainingAttempts === 0) { return NextResponse.json(
   { error: 'Too many failed attempts. Please request a new email change.',
   locked: true, },
   { status: 429 }

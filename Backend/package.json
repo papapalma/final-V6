@@ -27,6 +27,8 @@
     "migrate:cms": "node scripts/migrate-cms-settings.js",
     "migrate:cms-with-route": "node scripts/migrate-cms-settings.js --create-route",
     "verify:cms-migration": "node scripts/verify-cms-migration.js",
+    "benchmark:ocr": "ts-node --transpile-only -O \"{\\\"module\\\":\\\"commonjs\\\",\\\"moduleResolution\\\":\\\"node\\\"}\" scripts/benchmark-ocr.ts",
+    "benchmark:face-cv": "node scripts/benchmark-face-cv.mjs",
     "setup": "npm install && node scripts/verify-supabase.js",
     "lint": "oxlint",
     "lint:fix": "oxlint --fix"
@@ -34,6 +36,7 @@
   "dependencies": {
     "@supabase/ssr": "^0.10.3",
     "@supabase/supabase-js": "^2.97.0",
+    "@tesseract.js-data/eng": "^1.0.0",
     "@types/nodemailer": "^8.0.0",
     "bcryptjs": "^2.4.3",
     "dotenv": "^16.3.1",
@@ -43,6 +46,7 @@
     "react": "^18.2.0",
     "react-dom": "^18.2.0",
     "sharp": "^0.35.3",
+    "tesseract.js": "^7.0.0",
     "web-push": "^3.6.7",
     "zod": "^4.4.3"
   },

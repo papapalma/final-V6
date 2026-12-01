@@ -43,7 +43,7 @@ import { verifyEmailSignupSchema } from '@/utils/validators';
 import { validateOTP, markOTPAsVerified, getRemainingAttempts } from '@/services/otpService';
 import { supabaseAdmin } from '@/lib/supabase-admin';
 import { logger } from '@/utils/logger';
-import { checkRateLimit, getRateLimitKey } from '@/utils/rateLimit';
+import { checkRateLimit, getRateLimitKey, isRateLimitDisabled } from '@/utils/rateLimit';
 import { validationErrorResponse, successResponse, errorResponse } from '@/utils/responses';
 
 interface VerifyEmailSignupRequest {
@@ -170,7 +170,7 @@ await supabaseAdmin.from('audit_logs').insert({
 
       // Return 429 if locked out
 
-if (remainingAttempts === 0) {
+if (!isRateLimitDisabled() && remainingAttempts === 0) {
         return NextResponse.json(
           {
             success: false,

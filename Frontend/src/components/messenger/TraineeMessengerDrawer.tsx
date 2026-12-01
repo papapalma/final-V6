@@ -41,7 +41,7 @@ export const TraineeMessengerDrawer: React.FC = () => {
         whileTap={prefersReducedMotion ? undefined : { scale: 0.94 }}
         transition={{ duration: 0.14, ease: EASE_OUT }}
         onClick={() => setIsDrawerOpen(!isDrawerOpen)}
-        className="fixed bottom-20 right-4 z-40 flex size-14 items-center justify-center overflow-visible rounded-full border border-white/20 bg-gradient-to-tr from-blue-600 to-indigo-600 text-white shadow-lg shadow-blue-600/25 transition-shadow hover:shadow-xl hover:shadow-blue-600/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 sm:bottom-6 sm:right-6 no-print"
+        className="fixed bottom-20 right-4 z-40 flex size-14 items-center justify-center overflow-visible rounded-full border border-white/20 bg-gradient-to-tr from-blue-600 to-indigo-600 text-white shadow-lg shadow-blue-600/25 transition-shadow hover:shadow-xl hover:shadow-blue-600/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 lg:bottom-6 sm:right-6 no-print"
         title={dockAriaLabel}
         aria-label={dockAriaLabel}
         aria-expanded={isDrawerOpen}

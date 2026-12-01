@@ -26,6 +26,28 @@ export class TraineeService {
     return typeof email === 'string' && email.trim().length > 0 ? this.normalizeEmail(email) : undefined;
   }
 
+  private getLatestActivityTimestamp(row: any): number {
+    let latest = row?.created_at ? Date.parse(row.created_at) : 0;
+    if (Number.isNaN(latest)) latest = 0;
+
+    if (Array.isArray(row?.enrollments)) {
+      for (const enrollment of row.enrollments) {
+        if (enrollment?.status === 'dropped' || enrollment?.status === 'failed') continue;
+        const createdTs = enrollment?.created_at ? Date.parse(enrollment.created_at) : 0;
+        const enrolledDateTs = enrollment?.enrollment_date ? Date.parse(enrollment.enrollment_date) : 0;
+        const ts = Math.max(
+          Number.isNaN(createdTs) ? 0 : createdTs,
+          Number.isNaN(enrolledDateTs) ? 0 : enrolledDateTs
+        );
+        if (ts > latest) {
+          latest = ts;
+        }
+      }
+    }
+
+    return latest;
+  }
+
   private async withThumbnail(trainee: Trainee): Promise<Trainee> {
     return {
       ...trainee,
@@ -91,6 +113,9 @@ if (filters?.search) {
         email: accountEmail || row.email,
       };
     });
+
+    // Surface newly re-enrolled existing trainees alongside newly registered ones
+    trainees.sort((a: any, b: any) => this.getLatestActivityTimestamp(b) - this.getLatestActivityTimestamp(a));
 
     // Batch-fetch latest remark per trainee in 1 query for authorized non-training-staff roles
     const canIncludeRemarks = Boolean(context && context.role !== 'staff_training_coordinator');

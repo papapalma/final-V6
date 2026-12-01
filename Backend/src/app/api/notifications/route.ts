@@ -28,6 +28,10 @@ import {
   getTraineeTodayAttendanceStatus,
   formatHHMM12,
 } from '@/lib/traineeAttendanceStatus';
+import {
+  getReviewAlertsSummary,
+  REVIEW_ALERT_ALLOWED_ROLES,
+} from '@/services/reviewAlertService';
 import { z } from 'zod';
 
 // Validation schemas
@@ -159,6 +163,25 @@ export const GET = withErrorHandler(async (request: NextRequest) => {
       createdAt: item.expected_return_date,
       href: '/lendings',
     })));
+  }
+
+  if ((REVIEW_ALERT_ALLOWED_ROLES as readonly string[]).includes(context.role)) {
+    const reviewSummary = await getReviewAlertsSummary({
+      tenantId: context.tenantId,
+      isSuperAdmin: context.isSuperAdmin,
+    });
+    notifications.push(
+      ...reviewSummary.items.map((item) => ({
+        id: `review-${item.id}`,
+        type: 'review_alert',
+        severity: item.severity,
+        kind: item.kind,
+        title: item.title,
+        description: item.description,
+        createdAt: item.created_at,
+        href: item.href,
+      }))
+    );
   }
 
   notifications.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());

@@ -1,4 +1,4 @@
-import { createContext, useContext, useState, useMemo, ReactNode, useEffect } from 'react';
+import { createContext, useContext, useState, useMemo, useRef, ReactNode, useEffect } from 'react';
 import { UserRole, getRolePermissions, Permission } from '../utils/roles';
 import { authLogger } from '../utils/activityLogger';
 import authService, { TenantSelectionResponse } from '../services/authService';
@@ -34,6 +34,7 @@ interface AuthContextType {
   permissions: Permission;
   hasPermission: (permission: keyof Permission) => boolean;
   getPostAuthRedirectPath: () => string | null;
+  getLastLoginError?: () => string | null;
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
@@ -69,6 +70,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   });
   const [postAuthRedirectPath, setPostAuthRedirectPath] = useState<string | null>(null);
+  const lastLoginErrorRef = useRef<string | null>(null);
 
   useEffect(() => {
     let mounted = true;
@@ -145,6 +147,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   };
 
   const login = async (email: string, password: string): Promise<boolean | TenantSelectionRequired> => {
+    lastLoginErrorRef.current = null;
     try {
       const response = await authService.login({ email, password });
 
@@ -185,10 +188,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // Login successful - component handles navigation using getPostAuthRedirectPath()
       return true;
     } catch (error) {
-      const errorMsg = error instanceof Error ? error.message : String(error);
-      const errorData = error instanceof Error && 'response' in error ? (error as any).response?.data : null;
+      const errorData = error && typeof error === 'object' && 'response' in error
+        ? (error as any).response?.data
+        : null;
+      const resolvedMessage =
+        errorData?.error ||
+        errorData?.message ||
+        (error && typeof error === 'object' && 'message' in error && typeof (error as any).message === 'string'
+          ? (error as any).message
+          : null);
+      lastLoginErrorRef.current = resolvedMessage && resolvedMessage.trim() ? resolvedMessage.trim() : null;
+      const errorMsg = lastLoginErrorRef.current || String(error);
       logger.error('Login error', { error: errorMsg, details: errorData, fullError: error });
-      authLogger.loginFailed(email, 'Invalid credentials');
+      authLogger.loginFailed(email, lastLoginErrorRef.current || 'Invalid credentials');
       return false;
     }
   };
@@ -271,8 +283,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return postAuthRedirectPath;
   };
 
+  const getLastLoginError = (): string | null => {
+    return lastLoginErrorRef.current;
+  };
+
   return (
-    <AuthContext.Provider value={{ user, login, selectTenant, logout, updateUserPreferredLanguage, isAuthenticated: !!user, isAuthReady, permissions, hasPermission, getPostAuthRedirectPath }}>
+    <AuthContext.Provider value={{ user, login, selectTenant, logout, updateUserPreferredLanguage, isAuthenticated: !!user, isAuthReady, permissions, hasPermission, getPostAuthRedirectPath, getLastLoginError }}>
       {children}
     </AuthContext.Provider>
   );

@@ -2,9 +2,23 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireTenantContext } from '@/middleware/tenantContext';
 import { handleOptionsRequest, corsResponse } from '@/middleware/cors';
 import { logger } from '@/utils/logger';
-import { uploadRequirementFile, getTraineeRequirementFiles } from '@/services/trainingRequirementService';
+import {
+  uploadRequirementFile,
+  getTraineeRequirementFiles,
+  saveRequirementOcrAnalysis,
+} from '@/services/trainingRequirementService';
 import { supabaseAdmin } from '@/lib/supabase-admin';
 import { verifyUploadToken } from '@/lib/auth/jwt';
+import { FeatureKey, isFeatureEnabled, getFeatureFlagConfig } from '@/lib/featureFlags';
+import {
+  analyzeRequirementDocument,
+  resolveOcrConfig,
+} from '@/services/documentOcrService';
+import {
+  buildOcrAlertItem,
+  emitReviewAlert,
+  isOcrAlertUnreviewed,
+} from '@/services/reviewAlertService';
 
 export async function OPTIONS(request: NextRequest) {
   return handleOptionsRequest(request);
@@ -30,7 +44,7 @@ export async function POST(
 
     const { data: trainee, error: traineeError } = await supabaseAdmin
       .from('trainees')
-      .select('id, tenant_id, registration_status, user_id, email')
+      .select('id, tenant_id, registration_status, user_id, email, first_name, last_name')
       .eq('id', traineeId)
       .single();
 
@@ -109,7 +123,7 @@ export async function POST(
 
     const { data: requirementDefinition } = await supabaseAdmin
       .from('requirement_definitions')
-      .select('id')
+      .select('id, display_name')
       .eq('tenant_id', tenantId)
       .eq('requirement_type', requirementType)
       .eq('is_active', true)
@@ -130,6 +144,51 @@ export async function POST(
       mimeType: file.type || undefined,
       userId: userId || '00000000-0000-0000-0000-000000000000',
     });
+
+    // Module B: Optional passive/advisory offline OCR & quality pre-screening (never blocks upload)
+    try {
+      const ocrEnabled = await isFeatureEnabled(tenantId, FeatureKey.OCR_DOCUMENT_SCREENING);
+      if (ocrEnabled) {
+        const rawConfig = await getFeatureFlagConfig(tenantId, FeatureKey.OCR_DOCUMENT_SCREENING);
+        const ocrAnalysis = await analyzeRequirementDocument({
+          buffer,
+          fileName: file.name,
+          mimeType: file.type || null,
+          requirementType,
+          traineeFirstName: trainee.first_name ?? null,
+          traineeLastName: trainee.last_name ?? null,
+          config: resolveOcrConfig(rawConfig),
+        });
+        await saveRequirementOcrAnalysis(tenantId, uploadedFile.id, ocrAnalysis);
+        uploadedFile.ocr_analysis = ocrAnalysis;
+
+        if (isOcrAlertUnreviewed(ocrAnalysis)) {
+          const traineeName =
+            `${trainee.first_name || ''} ${trainee.last_name || ''}`.trim() || 'Trainee';
+          emitReviewAlert(
+            tenantId,
+            buildOcrAlertItem({
+              fileId: uploadedFile.id,
+              traineeId,
+              traineeName,
+              requirementDefId: requirementDefinition.id,
+              requirementType,
+              requirementName:
+                requirementDefinition.display_name || requirementType.replace(/_/g, ' '),
+              fileName: file.name,
+              ocr: ocrAnalysis,
+              uploadedAt: uploadedFile.uploaded_at,
+            })
+          );
+        }
+      }
+    } catch (ocrErr: any) {
+      logger.warn('[TRAINING_REQUIREMENT] Advisory OCR screening skipped on error', {
+        traineeId,
+        requirementType,
+        error: ocrErr?.message ?? String(ocrErr),
+      });
+    }
 
     logger.info('Requirement file uploaded', { traineeId, requirementType, userId });
     return corsResponse({ success: true, data: uploadedFile, file: uploadedFile }, request);

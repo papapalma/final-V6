@@ -13,12 +13,13 @@
  * **Validates: Requirements 4.1, Admin requirements management components**
  */
 
-import { useState, useMemo } from 'react';
+import { useState, useMemo, useRef, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useRequirementDefinitions } from '../hooks/useRequirementDefinitions';
 import { useUpdateRequirementDefinition } from '../hooks/useUpdateRequirementDefinition';
 import { useDeleteRequirementDefinition } from '../hooks/useDeleteRequirementDefinition';
 import { RequirementDefinition } from '../types/requirementDefinition';
+import { cn } from './ui/utils';
 import {
   Card,
   CardContent,
@@ -45,6 +46,8 @@ import {
 } from './ui/pagination';
 import { Badge } from './ui/badge';
 import { Button } from './ui/button';
+import { NotificationBadge, formatBadgeAriaLabel } from './ui/notification-badge';
+import { useReviewAlerts } from '../contexts/ReviewAlertsContext';
 import {
   Select,
   SelectContent,
@@ -65,6 +68,8 @@ import {
   MoreVertical,
   Power,
   Plus,
+  ShieldCheck,
+  ShieldOff,
 } from 'lucide-react';
 import {
   DropdownMenu,
@@ -101,6 +106,8 @@ export interface RequirementDefinitionsListProps {
   onAddRequirement?: () => void;
 }
 
+type ToggleField = 'active' | 'mandatory';
+
 /**
  * RequirementDefinitionsList Component
  */
@@ -119,9 +126,32 @@ export function RequirementDefinitionsList({
   );
   const [searchTerm, setSearchTerm] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<RequirementDefinition | null>(null);
+  const [pendingToggles, setPendingToggles] = useState<Record<string, ToggleField>>({});
+  const [settledBadge, setSettledBadge] = useState<{ id: string; field: ToggleField } | null>(null);
+  const settleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const navigate = useNavigate();
-  const { mutate: updateRequirement, isPending: isUpdating } = useUpdateRequirementDefinition();
+  const { ocrByRequirementDef, ocrByRequirementType } = useReviewAlerts();
+  const { mutate: updateRequirement } = useUpdateRequirementDefinition();
   const { mutateAsync: deleteRequirement, isPending: isDeleting } = useDeleteRequirementDefinition();
+
+  useEffect(() => {
+    return () => {
+      if (settleTimerRef.current) {
+        clearTimeout(settleTimerRef.current);
+      }
+    };
+  }, []);
+
+  const triggerBadgeSettle = (id: string, field: ToggleField) => {
+    if (settleTimerRef.current) {
+      clearTimeout(settleTimerRef.current);
+    }
+    setSettledBadge({ id, field });
+    settleTimerRef.current = setTimeout(() => {
+      setSettledBadge((curr) => (curr?.id === id && curr.field === field ? null : curr));
+      settleTimerRef.current = null;
+    }, 220);
+  };
 
   // Determine isActive query parameter based on filter
   const isActiveQuery =
@@ -200,24 +230,63 @@ export function RequirementDefinitionsList({
     navigate(`/admin/requirements/${requirement.id}/edit`);
   };
 
-  // Handle active/inactive quick toggle
-  const handleToggleActive = async (requirement: RequirementDefinition) => {
-    const nextActive = !requirement.is_active;
-    logger.info('[RequirementDefinitionsList] Toggle active clicked', {
-      requirementId: requirement.id,
-      nextActive,
-    });
+  // Handle active/inactive or mandatory/optional quick toggle with per-row pending tracking
+  const handleToggleField = async (
+    requirement: RequirementDefinition,
+    field: ToggleField
+  ) => {
+    if (pendingToggles[requirement.id]) return;
+
+    const isMandatoryField = field === 'mandatory';
+    const nextValue = isMandatoryField
+      ? !requirement.is_mandatory
+      : !requirement.is_active;
+
+    setPendingToggles((prev) => ({ ...prev, [requirement.id]: field }));
+    logger.info(
+      isMandatoryField
+        ? '[RequirementDefinitionsList] Toggle mandatory clicked'
+        : '[RequirementDefinitionsList] Toggle active clicked',
+      {
+        requirementId: requirement.id,
+        ...(isMandatoryField ? { nextMandatory: nextValue } : { nextActive: nextValue }),
+      }
+    );
+
     try {
-      await updateRequirement(requirement.id, { isActive: nextActive });
+      await updateRequirement(
+        requirement.id,
+        isMandatoryField ? { isMandatory: nextValue } : { isActive: nextValue }
+      );
       toast.success(
-        nextActive
-          ? `"${requirement.display_name}" activated`
-          : `"${requirement.display_name}" deactivated`
+        isMandatoryField
+          ? nextValue
+            ? `"${requirement.display_name}" marked as mandatory`
+            : `"${requirement.display_name}" marked as optional`
+          : nextValue
+            ? `"${requirement.display_name}" activated`
+            : `"${requirement.display_name}" deactivated`
       );
       await refetch();
+      triggerBadgeSettle(requirement.id, field);
     } catch (err) {
-      logger.error('[RequirementDefinitionsList] Toggle active failed', { error: err });
-      toast.error('Failed to update requirement status');
+      logger.error(
+        isMandatoryField
+          ? '[RequirementDefinitionsList] Toggle mandatory failed'
+          : '[RequirementDefinitionsList] Toggle active failed',
+        { error: err }
+      );
+      toast.error(
+        isMandatoryField
+          ? 'Failed to update mandatory requirement status'
+          : 'Failed to update requirement status'
+      );
+    } finally {
+      setPendingToggles((prev) => {
+        const next = { ...prev };
+        delete next[requirement.id];
+        return next;
+      });
     }
   };
 
@@ -501,23 +570,68 @@ export function RequirementDefinitionsList({
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {filteredData.map((requirement) => (
+                  {filteredData.map((requirement) => {
+                    const rowPendingField = pendingToggles[requirement.id];
+                    const isMandatoryPending = rowPendingField === 'mandatory';
+                    const isActivePending = rowPendingField === 'active';
+                    const isMandatorySettled =
+                      settledBadge?.id === requirement.id &&
+                      settledBadge.field === 'mandatory';
+                    const isActiveSettled =
+                      settledBadge?.id === requirement.id &&
+                      settledBadge.field === 'active';
+                    const ocrAlertCount =
+                      ocrByRequirementDef[requirement.id] ??
+                      ocrByRequirementType[requirement.requirement_type] ??
+                      0;
+
+                    return (
                     <TableRow
                       key={requirement.id}
                       onClick={() => handleViewDetails(requirement)}
-                      className="req-row-interactive cursor-pointer"
+                      className={cn(
+                        'req-row-interactive cursor-pointer',
+                        ocrAlertCount > 0 && 'bg-red-50/30 dark:bg-red-950/15'
+                      )}
                     >
                       <TableCell className="font-semibold">
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleViewDetails(requirement);
-                          }}
-                          className="text-left hover:underline focus-visible:outline-none focus-visible:underline"
-                        >
-                          {requirement.display_name}
-                        </button>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleViewDetails(requirement);
+                            }}
+                            className="text-left hover:underline focus-visible:outline-none focus-visible:underline"
+                          >
+                            {requirement.display_name}
+                          </button>
+                          {ocrAlertCount > 0 && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                navigate(`/admin/requirements/${requirement.id}?filter=ocr_review`);
+                              }}
+                              aria-label={formatBadgeAriaLabel(
+                                `Review OCR alerts for ${requirement.display_name}`,
+                                ocrAlertCount,
+                                'document needing OCR review',
+                                'documents needing OCR review'
+                              )}
+                              className="inline-flex items-center gap-1.5 rounded-full border border-red-200 bg-red-50 dark:border-red-900/70 dark:bg-red-950/30 py-0.5 pl-2.5 pr-1 text-[11px] font-semibold text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-950/50 transition-colors cursor-pointer"
+                            >
+                              <span>OCR Review</span>
+                              <NotificationBadge
+                                variant="count"
+                                count={ocrAlertCount}
+                                size="sm"
+                                position="inline"
+                                ringClassName="ring-red-50 dark:ring-red-950"
+                              />
+                            </button>
+                          )}
+                        </div>
                       </TableCell>
                       <TableCell className="max-w-[250px] truncate text-sm text-muted-foreground">
                         {requirement.description}
@@ -530,6 +644,11 @@ export function RequirementDefinitionsList({
                       <TableCell className="text-center">
                         <Badge
                           variant={requirement.is_mandatory ? 'default' : 'secondary'}
+                          aria-busy={isMandatoryPending || undefined}
+                          className={cn(
+                            isMandatoryPending && 'req-badge-pending',
+                            isMandatorySettled && 'req-badge-settle'
+                          )}
                         >
                           {requirement.is_mandatory ? 'Yes' : 'No'}
                         </Badge>
@@ -537,11 +656,14 @@ export function RequirementDefinitionsList({
                       <TableCell className="text-center">
                         <Badge
                           variant={requirement.is_active ? 'default' : 'outline'}
-                          className={
+                          aria-busy={isActivePending || undefined}
+                          className={cn(
                             requirement.is_active
                               ? 'bg-emerald-500/15 text-emerald-700 border-emerald-500/25 dark:bg-emerald-500/20 dark:text-emerald-300'
-                              : 'text-muted-foreground'
-                          }
+                              : 'text-muted-foreground',
+                            isActivePending && 'req-badge-pending',
+                            isActiveSettled && 'req-badge-settle'
+                          )}
                         >
                           {requirement.is_active ? 'Active' : 'Inactive'}
                         </Badge>
@@ -556,12 +678,11 @@ export function RequirementDefinitionsList({
                               <div
                                 className="req-progress-fill bg-primary h-full w-full"
                                 style={{
-                                  transform: `scaleX(${
-                                    Math.min(
-                                      100,
-                                      Math.max(0, requirement.submission_stats.completion_rate)
-                                    ) / 100
-                                  })`,
+                                  transform: `scaleX(${Math.min(
+                                    100,
+                                    Math.max(0, requirement.submission_stats.completion_rate)
+                                  ) / 100
+                                    })`,
                                 }}
                               />
                             </div>
@@ -620,8 +741,19 @@ export function RequirementDefinitionsList({
                               Edit
                             </DropdownMenuItem>
                             <DropdownMenuItem
-                              disabled={isUpdating}
-                              onClick={() => void handleToggleActive(requirement)}
+                              disabled={rowPendingField !== undefined}
+                              onClick={() => void handleToggleField(requirement, 'mandatory')}
+                            >
+                              {requirement.is_mandatory ? (
+                                <ShieldOff className="size-4 mr-2" />
+                              ) : (
+                                <ShieldCheck className="size-4 mr-2" />
+                              )}
+                              {requirement.is_mandatory ? 'Make Optional' : 'Make Mandatory'}
+                            </DropdownMenuItem>
+                            <DropdownMenuItem
+                              disabled={rowPendingField !== undefined}
+                              onClick={() => void handleToggleField(requirement, 'active')}
                             >
                               <Power className="size-4 mr-2" />
                               {requirement.is_active ? 'Deactivate' : 'Activate'}
@@ -641,7 +773,8 @@ export function RequirementDefinitionsList({
                         </DropdownMenu>
                       </TableCell>
                     </TableRow>
-                  ))}
+                    );
+                  })}
                 </TableBody>
               </Table>
             </div>
@@ -663,14 +796,14 @@ export function RequirementDefinitionsList({
                 </Select>
               </div>
 
-              <div className="text-sm text-muted-foreground">
+              <div className="text-center text-xs text-muted-foreground sm:text-left sm:whitespace-nowrap">
                 Showing {pagination.total === 0 ? 0 : (page - 1) * limit + 1} to{' '}
                 {Math.min(page * limit, pagination.total)} of{' '}
                 {pagination.total} requirements
               </div>
 
-              <Pagination>
-                <PaginationContent>
+              <Pagination className="w-full sm:w-auto">
+                <PaginationContent className="sm:justify-end">
                   <PaginationItem>
                     <PaginationPrevious
                       onClick={() =>

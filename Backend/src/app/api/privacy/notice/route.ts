@@ -22,10 +22,10 @@ import { withErrorHandler } from '@/middleware/errorHandler';
 import { handleOptionsRequest } from '@/middleware/cors';
 
 /** Increment this version string whenever the privacy notice content changes. */
-const CURRENT_CONSENT_VERSION = '1.0.0';
+const CURRENT_CONSENT_VERSION = '1.1.0';
 
 /** Effective date of the current privacy notice */
-const EFFECTIVE_DATE = '2025-01-01';
+const EFFECTIVE_DATE = '2026-11-28';
 
 export async function OPTIONS(request: NextRequest) {
   return handleOptionsRequest(request);
@@ -81,9 +81,9 @@ export const GET = withErrorHandler(async (_request: NextRequest) => {
         purpose: 'Training program management and certificate generation',
       },
       {
-        category: 'Profile Photo',
-        examples: 'Photograph uploaded during registration',
-        purpose: 'Trainee identification',
+        category: 'Profile Photo & Automated Advisory Verification',
+        examples: 'Profile photograph, attendance selfies, and scalar verification/OCR advisory scores (no facial biometric vectors are stored)',
+        purpose: 'Trainee identification, ephemeral on-device advisory selfie verification, and local offline requirement pre-screening; final decisions are always made by human BMDC staff',
       },
       {
         category: 'Emergency Contact',

@@ -112,6 +112,19 @@ const anonymizedEmail = `anonymized-${id.replace(/-/g, '').substring(0, 12)}@del
 
       if (anonErr) throw anonErr;
 
+      // Clear advisory CV and OCR metadata on right-to-erasure (RA 10173; non-fatal if migration not yet applied)
+      await supabaseAdmin
+        .from('attendance')
+        .update({ cv_verification: null })
+        .eq('trainee_id', id)
+        .then(() => {}, () => {});
+
+      await supabaseAdmin
+        .from('training_requirement_files')
+        .update({ ocr_analysis: null })
+        .eq('trainee_id', id)
+        .then(() => {}, () => {});
+
       // Log the anonymization (Req 22.5)
 
 await writeAuditLog({ tenantId: trainee.tenant_id,

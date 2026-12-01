@@ -4,6 +4,10 @@ import DashboardLayout from '../components/DashboardLayout';
 import PWAStatus from '../components/PWAStatus';
 import LanguageSegmentedControl from '../components/LanguageSegmentedControl';
 import { BrandLogo } from '../components/BrandLogo';
+import {
+  AiFeatureFlagsSection,
+  useAiFeatureFlags,
+} from '../components/settings/AiFeatureFlagsSection';
 import { useAuth } from '../contexts/AuthContext';
 import { useBranding } from '../contexts/BrandingContext';
 import { useTheme } from '../contexts/ThemeContext';
@@ -28,6 +32,7 @@ import {
   Sparkles,
   Wifi,
   Globe,
+  ScanFace,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import {
@@ -61,6 +66,8 @@ export default function SettingsPage() {
   const iosMode = isIOS();
   const instructions = getInstallInstructions();
   const isTrainee = user?.role === 'trainee';
+  const isLocalAdmin = user?.role === 'local_admin';
+  const aiFlagsState = useAiFeatureFlags(isLocalAdmin, user?.tenantId);
 
   useEffect(() => {
     setIsPWAInstalled(isStandalone());
@@ -440,6 +447,31 @@ export default function SettingsPage() {
             </CardContent>
           </Card>
 
+          {/* AI & Computer Vision Feature Flags (Local Admin Only) */}
+          {isLocalAdmin && (
+            <Card data-testid="ai-feature-flags-desktop-card">
+              <CardHeader>
+                <div className="flex items-start justify-between gap-4">
+                  <div className="space-y-1">
+                    <CardTitle className="flex items-center gap-2">
+                      <ScanFace className="size-5 text-primary shrink-0" aria-hidden="true" />
+                      <span>AI &amp; Computer Vision</span>
+                    </CardTitle>
+                    <CardDescription>
+                      Enable or disable local advisory verification modules for your training center.
+                    </CardDescription>
+                  </div>
+                  <Badge variant="secondary" className="py-0.5 px-2 text-xs shrink-0">
+                    Local Admin
+                  </Badge>
+                </div>
+              </CardHeader>
+              <CardContent>
+                <AiFeatureFlagsSection state={aiFlagsState} idPrefix="desktop" />
+              </CardContent>
+            </Card>
+          )}
+
           {/* PWA Status & Advanced Storage Settings (Golden Rule asymmetric heading mt-8 mb-3) */}
           <div>
             <h3 className="text-lg font-semibold mt-8 mb-3">{t('settings.pwaDiagnosticTitle')}</h3>
@@ -550,6 +582,24 @@ export default function SettingsPage() {
               </div>
             </AccordionContent>
           </AccordionItem>
+
+          {isLocalAdmin && (
+            <AccordionItem
+              value="ai-cv-flags"
+              data-testid="ai-feature-flags-mobile-accordion"
+              className="rounded-lg border bg-card px-4"
+            >
+              <AccordionTrigger>
+                <div className="flex items-center gap-3">
+                  <ScanFace className="size-5 text-primary" aria-hidden="true" />
+                  <span>AI &amp; Computer Vision</span>
+                </div>
+              </AccordionTrigger>
+              <AccordionContent className="pb-4 pt-2">
+                <AiFeatureFlagsSection state={aiFlagsState} idPrefix="mobile" />
+              </AccordionContent>
+            </AccordionItem>
+          )}
 
           <AccordionItem value="pwa-advanced" className="rounded-lg border bg-card px-4">
             <AccordionTrigger>

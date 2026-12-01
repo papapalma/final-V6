@@ -369,63 +369,63 @@ export default function DashboardPage() {
         <div className={`grid gap-3 ${kpiGridCols}`}>
           {loading && stats.length === 0
             ? Array.from({ length: expectedKpiCount }).map((_, idx) => (
+              <Card
+                key={`kpi-skeleton-${idx}`}
+                data-testid="kpi-skeleton-card"
+                className="h-full justify-between gap-3 p-4"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <Skeleton className="h-3.5 w-24" />
+                  <Skeleton className="size-9 shrink-0 rounded-lg" />
+                </div>
+                <div>
+                  <Skeleton className="h-9 w-16" />
+                  <Skeleton className="mt-2 h-3.5 w-20" />
+                </div>
+              </Card>
+            ))
+            : stats.map((stat) => (
+              <Link
+                key={stat.label}
+                to={stat.href}
+                className="group block rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
                 <Card
-                  key={`kpi-skeleton-${idx}`}
-                  data-testid="kpi-skeleton-card"
-                  className="h-full justify-between gap-3 p-4"
+                  interactive
+                  className={`h-full justify-between gap-3 p-4 ${stat.gradient} ${stat.border}`}
                 >
                   <div className="flex items-start justify-between gap-2">
-                    <Skeleton className="h-3.5 w-24" />
-                    <Skeleton className="size-9 shrink-0 rounded-lg" />
+                    <span className="text-[11px] sm:text-xs font-semibold uppercase tracking-wide text-muted-foreground leading-snug line-clamp-1">
+                      {stat.label}
+                    </span>
+                    <div className={`flex size-9 shrink-0 items-center justify-center rounded-lg ${stat.iconBg}`}>
+                      <stat.icon className="size-4" />
+                    </div>
                   </div>
                   <div>
-                    <Skeleton className="h-9 w-16" />
-                    <Skeleton className="mt-2 h-3.5 w-20" />
+                    <p
+                      data-testid={`kpi-value-${stat.label}`}
+                      className="app-display text-4xl xl:text-[2.5rem] font-extrabold leading-none tracking-tight tabular-nums text-foreground"
+                    >
+                      {Number(stat.value ?? 0).toLocaleString()}
+                    </p>
+                    <div className="mt-2 flex items-center justify-between gap-2">
+                      <div className="flex min-w-0 items-center gap-1 text-xs">
+                        {stat.trendUp ? (
+                          <TrendingUp className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                        ) : (
+                          <TrendingDown className="size-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                        )}
+                        <span className="truncate font-semibold tabular-nums text-foreground/80">
+                          {stat.trend}
+                        </span>
+                      </div>
+                      <ArrowUpRight className="size-4 shrink-0 text-muted-foreground/70 transition-transform duration-150 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-foreground" />
+                    </div>
                   </div>
                 </Card>
-              ))
-            : stats.map((stat) => (
-                <Link
-                  key={stat.label}
-                  to={stat.href}
-                  className="group block rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                >
-                  <Card
-                    interactive
-                    className={`h-full justify-between gap-3 p-4 ${stat.gradient} ${stat.border}`}
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <span className="text-[11px] sm:text-xs font-semibold uppercase tracking-wide text-muted-foreground leading-snug line-clamp-1">
-                        {stat.label}
-                      </span>
-                      <div className={`flex size-9 shrink-0 items-center justify-center rounded-lg ${stat.iconBg}`}>
-                        <stat.icon className="size-4" />
-                      </div>
-                    </div>
-                    <div>
-                      <p
-                        data-testid={`kpi-value-${stat.label}`}
-                        className="app-display text-4xl xl:text-[2.5rem] font-extrabold leading-none tracking-tight tabular-nums text-foreground"
-                      >
-                        {Number(stat.value ?? 0).toLocaleString()}
-                      </p>
-                      <div className="mt-2 flex items-center justify-between gap-2">
-                        <div className="flex min-w-0 items-center gap-1 text-xs">
-                          {stat.trendUp ? (
-                            <TrendingUp className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                          ) : (
-                            <TrendingDown className="size-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
-                          )}
-                          <span className="truncate font-semibold tabular-nums text-foreground/80">
-                            {stat.trend}
-                          </span>
-                        </div>
-                        <ArrowUpRight className="size-4 shrink-0 text-muted-foreground/70 transition-transform duration-150 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-foreground" />
-                      </div>
-                    </div>
-                  </Card>
-                </Link>
-              ))}
+              </Link>
+            ))}
         </div>
 
         {/* Quick Actions - Compact Single-Row Gradient Tiles */}
@@ -504,18 +504,17 @@ export default function DashboardPage() {
                 </Table>
               </CardContent>
               {totalActivityPages > 1 && (
-                <div className="border-t px-6 py-3 bg-muted/30">
-                  <div className="flex flex-col sm:flex-row items-center justify-between gap-4">
-                    <div className="text-xs text-muted-foreground">
-                      Page {activityPage} of {totalActivityPages} • Showing {paginatedRecentActivity.length} of {recentActivity.length} entries
-                    </div>
-                    <Pagination>
-                      <PaginationContent>
+                <div className="border-t bg-muted/30 px-6 py-3">
+                  <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                    <p className="text-center text-xs text-muted-foreground sm:text-left sm:whitespace-nowrap">
+                      Showing {activityStart + 1} to {Math.min(activityStart + rowsPerPage, recentActivity.length)} of {recentActivity.length} entries
+                    </p>
+                    <Pagination className="w-full sm:w-auto">
+                      <PaginationContent className="sm:justify-end">
                         <PaginationItem>
                           <PaginationPrevious
                             onClick={() => setActivityPage(prev => Math.max(1, prev - 1))}
                             className={activityPage === 1 ? 'pointer-events-none opacity-50' : 'cursor-pointer'}
-                            size={undefined}
                           />
                         </PaginationItem>
 
@@ -531,7 +530,6 @@ export default function DashboardPage() {
                                   onClick={() => setActivityPage(page)}
                                   isActive={activityPage === page}
                                   className="cursor-pointer"
-                                  size={undefined}
                                 >
                                   {page}
                                 </PaginationLink>
@@ -554,7 +552,6 @@ export default function DashboardPage() {
                           <PaginationNext
                             onClick={() => setActivityPage(prev => Math.min(totalActivityPages, prev + 1))}
                             className={activityPage === totalActivityPages ? 'pointer-events-none opacity-50' : 'cursor-pointer'}
-                            size={undefined}
                           />
                         </PaginationItem>
                       </PaginationContent>

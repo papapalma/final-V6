@@ -46,13 +46,19 @@ import {
   LayoutGrid,
   Table as TableIcon,
   Eye,
+  ShieldCheck,
+  CheckCircle2,
+  FileWarning,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import registrationService from '../services/registrationService';
 import api from '../services/api';
 import { TableSkeleton } from '../components/LoadingSkeletons';
 import { PaginationWrapper } from '../components/PaginationWrapper';
+import { NotificationBadge, formatBadgeAriaLabel } from '../components/ui/notification-badge';
 import FilePreviewModal, { FilePreviewData } from '../components/FilePreviewModal';
+import { OcrAdvisoryBadge } from '../components/requirements/OcrAdvisoryBadge';
+import { useReviewAlerts } from '../contexts/ReviewAlertsContext';
 import logger from '../utils/logger';
 
 type ViewMode = 'card' | 'table';
@@ -86,7 +92,10 @@ interface Registration {
 }
 
 export default function RegistrationsPage() {
+  const { ocrByTrainee, resolveOcrAlert, optimisticallyClearTraineeOcrAlerts, refreshAlerts } = useReviewAlerts();
   const [registrations, setRegistrations] = useState<Registration[]>([]);
+  const [ocrReviewOnly, setOcrReviewOnly] = useState(false);
+  const [resolvingOcrFileId, setResolvingOcrFileId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [searching, setSearching] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -229,6 +238,8 @@ export default function RegistrationsPage() {
     const targetId = selectedRegistration.id;
     try {
       await registrationService.approveRegistration(targetId);
+      optimisticallyClearTraineeOcrAlerts(targetId);
+      void refreshAlerts();
       toast.success('Registration approved successfully');
       // Optimistically update local registrations list for fluid exit transition
       setRegistrations(prev =>
@@ -261,6 +272,8 @@ export default function RegistrationsPage() {
     const targetId = selectedRegistration.id;
     try {
       await registrationService.rejectRegistration(targetId, rejectionReason);
+      optimisticallyClearTraineeOcrAlerts(targetId);
+      void refreshAlerts();
       toast.success('Registration rejected');
       // Optimistically update local registrations list for fluid exit transition
       setRegistrations(prev =>
@@ -300,10 +313,26 @@ export default function RegistrationsPage() {
     }
   };
 
-  const paginatedRegistrations = registrations.slice(
+  const registrationsWithOcrAlertsCount = registrations.filter(
+    (r) => (ocrByTrainee[r.id] ?? 0) > 0
+  ).length;
+
+  const visibleRegistrations = ocrReviewOnly
+    ? registrations.filter((r) => (ocrByTrainee[r.id] ?? 0) > 0)
+    : registrations;
+
+  const paginatedRegistrations = visibleRegistrations.slice(
     (page - 1) * pageSize,
     page * pageSize
   );
+
+  const modalUnreviewedDocCount = requirementFiles.filter((rf: any) =>
+    Boolean(
+      rf.ocr_analysis &&
+        !rf.ocr_analysis.staff_review &&
+        (rf.ocr_analysis.status === 'flagged' || rf.ocr_analysis.status === 'needs_review')
+    )
+  ).length;
 
   return (
     <DashboardLayout title="Registration Management">
@@ -330,7 +359,34 @@ export default function RegistrationsPage() {
               className="pl-10 h-9 text-sm"
             />
           </div>
-          <div className="flex items-center gap-2 sm:gap-3">
+          <div className="flex items-center gap-2 sm:gap-3 flex-wrap">
+            {(registrationsWithOcrAlertsCount > 0 || ocrReviewOnly) && (
+              <Button
+                type="button"
+                size="sm"
+                variant={ocrReviewOnly ? 'destructive' : 'outline'}
+                onClick={() => {
+                  setOcrReviewOnly((prev) => !prev);
+                  setPage(1);
+                }}
+                aria-pressed={ocrReviewOnly}
+                className={`h-9 gap-1.5 py-2 px-3.5 text-xs shrink-0 active:scale-[0.97] transition-[transform,background-color,border-color] duration-150 ${
+                  !ocrReviewOnly && registrationsWithOcrAlertsCount > 0
+                    ? 'border-red-300 text-red-700 hover:bg-red-50 dark:border-red-900/70 dark:text-red-300 dark:hover:bg-red-950/30'
+                    : ''
+                }`}
+              >
+                <FileWarning className="size-3.5" />
+                <span>Needs OCR Review</span>
+                <NotificationBadge
+                  variant="count"
+                  count={registrationsWithOcrAlertsCount}
+                  size="sm"
+                  position="inline"
+                  ringClassName={ocrReviewOnly ? 'ring-destructive' : 'ring-background'}
+                />
+              </Button>
+            )}
             <Select value={statusFilter} onValueChange={(value: any) => {
               setStatusFilter(value);
               setPage(1);
@@ -399,12 +455,14 @@ export default function RegistrationsPage() {
               ))}
             </div>
           </>
-        ) : registrations.length === 0 ? (
+        ) : visibleRegistrations.length === 0 ? (
           <Card>
             <CardContent className="flex flex-col items-center justify-center py-8 sm:py-12 text-center">
               <FileText className="mb-4 size-8 sm:size-12 text-muted-foreground" />
               <p className="text-xs sm:text-sm text-muted-foreground">
-                No registrations found
+                {ocrReviewOnly
+                  ? 'No registrations currently have documents needing OCR review'
+                  : 'No registrations found'}
               </p>
             </CardContent>
           </Card>
@@ -426,10 +484,14 @@ export default function RegistrationsPage() {
                       </TableRow>
                     </TableHeader>
                     <TableBody>
-                      {paginatedRegistrations.map((registration) => (
+                      {paginatedRegistrations.map((registration) => {
+                        const ocrAlertCount = ocrByTrainee[registration.id] ?? 0;
+                        return (
                         <TableRow
                           key={registration.id}
-                          className="cursor-pointer hover:bg-muted/50"
+                          className={`cursor-pointer hover:bg-muted/50 ${
+                            ocrAlertCount > 0 ? 'bg-red-50/25 dark:bg-red-950/15' : ''
+                          }`}
                           onClick={() => {
                             setSelectedRegistration(registration);
                             setViewDetailsOpen(true);
@@ -461,7 +523,29 @@ export default function RegistrationsPage() {
                             </span>
                           </TableCell>
                           <TableCell>
-                            {getStatusBadge(registration.registration_status)}
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {getStatusBadge(registration.registration_status)}
+                              {ocrAlertCount > 0 && (
+                                <span
+                                  aria-label={formatBadgeAriaLabel(
+                                    `${registration.first_name} ${registration.last_name} OCR review`,
+                                    ocrAlertCount,
+                                    'document needing OCR review',
+                                    'documents needing OCR review'
+                                  )}
+                                  className="inline-flex items-center gap-1.5 rounded-full border border-red-200 bg-red-50 dark:border-red-900/70 dark:bg-red-950/30 py-0.5 pl-2 pr-1 text-[11px] font-semibold text-red-700 dark:text-red-300"
+                                >
+                                  <span>OCR Review</span>
+                                  <NotificationBadge
+                                    variant="count"
+                                    count={ocrAlertCount}
+                                    size="sm"
+                                    position="inline"
+                                    ringClassName="ring-red-50 dark:ring-red-950"
+                                  />
+                                </span>
+                              )}
+                            </div>
                           </TableCell>
                           <TableCell className="text-muted-foreground">
                             {new Date(registration.created_at).toLocaleDateString()}
@@ -519,7 +603,8 @@ export default function RegistrationsPage() {
                             </div>
                           </TableCell>
                         </TableRow>
-                      ))}
+                        );
+                      })}
                     </TableBody>
                   </Table>
                 </CardContent>
@@ -529,7 +614,9 @@ export default function RegistrationsPage() {
             {/* Card View (Desktop when 'card', always on Mobile) */}
             <div className={`${viewMode === 'card' ? 'grid' : 'grid sm:hidden'} gap-3 sm:gap-4 md:gap-6 grid-cols-1 sm:grid-cols-2 lg:grid-cols-3`}>
               <AnimatePresence mode="popLayout">
-                {paginatedRegistrations.map((registration) => (
+                {paginatedRegistrations.map((registration) => {
+                  const ocrAlertCount = ocrByTrainee[registration.id] ?? 0;
+                  return (
                   <motion.div
                     layout
                     key={registration.id}
@@ -540,7 +627,11 @@ export default function RegistrationsPage() {
                     className="flex flex-col"
                   >
                     <Card
-                      className="group hover:shadow-lg transition-all cursor-pointer flex flex-col h-full"
+                      className={`group hover:shadow-lg transition-all cursor-pointer flex flex-col h-full ${
+                        ocrAlertCount > 0
+                          ? 'border-red-300 bg-red-50/20 hover:border-red-400 dark:border-red-900/70 dark:bg-red-950/15'
+                          : ''
+                      }`}
                       onClick={() => {
                         setSelectedRegistration(registration);
                         setViewDetailsOpen(true);
@@ -557,8 +648,28 @@ export default function RegistrationsPage() {
                             </CardDescription>
                           </div>
                         </div>
-                        <div className="flex flex-wrap gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           {getStatusBadge(registration.registration_status)}
+                          {ocrAlertCount > 0 && (
+                            <span
+                              aria-label={formatBadgeAriaLabel(
+                                `${registration.first_name} ${registration.last_name} OCR review`,
+                                ocrAlertCount,
+                                'document needing OCR review',
+                                'documents needing OCR review'
+                              )}
+                              className="inline-flex items-center gap-1.5 rounded-full border border-red-200 bg-red-50 dark:border-red-900/70 dark:bg-red-950/30 py-0.5 pl-2.5 pr-1 text-[11px] font-semibold text-red-700 dark:text-red-300"
+                            >
+                              <span>OCR Review</span>
+                              <NotificationBadge
+                                variant="count"
+                                count={ocrAlertCount}
+                                size="sm"
+                                position="inline"
+                                ringClassName="ring-red-50 dark:ring-red-950"
+                              />
+                            </span>
+                          )}
                         </div>
                       </CardHeader>
                       <CardContent className="flex-1 flex flex-col">
@@ -618,17 +729,18 @@ export default function RegistrationsPage() {
                       </CardContent>
                     </Card>
                   </motion.div>
-                ))}
+                  );
+                })}
               </AnimatePresence>
             </div>
           </>
         )}
 
         {/* Pagination */}
-        {registrations.length > pageSize && (
+        {visibleRegistrations.length > pageSize && (
           <PaginationWrapper
             currentPage={page}
-            totalPages={Math.ceil(total / pageSize)}
+            totalPages={Math.ceil(visibleRegistrations.length / pageSize)}
             onPageChange={setPage}
           />
         )}
@@ -736,12 +848,29 @@ export default function RegistrationsPage() {
 
                 {/* Inset Group 3: Submitted Requirements */}
                 <div className="rounded-xl border border-border/70 bg-muted/30 dark:bg-muted/15 p-4 space-y-3">
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-muted-foreground">
-                      <FileCheck className="size-3.5 text-primary" />
+                      <FileCheck className="size-3.5 text-primary shrink-0" />
                       <span>Submitted Documents</span>
+                      <NotificationBadge
+                        variant="count"
+                        count={modalUnreviewedDocCount}
+                        size="sm"
+                        position="inline"
+                        ringClassName="ring-muted"
+                        ariaLabel={
+                          modalUnreviewedDocCount > 0
+                            ? formatBadgeAriaLabel(
+                                'Submitted documents',
+                                modalUnreviewedDocCount,
+                                'document needing OCR review',
+                                'documents needing OCR review'
+                              )
+                            : undefined
+                        }
+                      />
                     </div>
-                    <span className="text-xs text-muted-foreground font-medium">
+                    <span className="text-xs text-muted-foreground font-medium shrink-0">
                       {requirementFiles.length} file{requirementFiles.length !== 1 ? 's' : ''}
                     </span>
                   </div>
@@ -760,54 +889,148 @@ export default function RegistrationsPage() {
                       </p>
                     </div>
                   ) : (
-                    <div className="space-y-2">
-                      {requirementFiles.map((rf: any) => (
-                        <div
-                          key={rf.id}
-                          className="flex items-center justify-between p-3 rounded-lg border border-border/60 bg-background/80 hover:bg-background transition-colors text-xs"
-                        >
-                          <div className="min-w-0 flex-1 mr-3 flex items-center gap-2.5">
-                            <div className="size-8 rounded-lg bg-primary/10 text-primary flex items-center justify-center shrink-0">
-                              <FileText className="size-4" />
+                    <div className="space-y-3">
+                      {requirementFiles.map((rf: any) => {
+                        const ocrNeedsReview = Boolean(
+                          rf.ocr_analysis &&
+                            !rf.ocr_analysis.staff_review &&
+                            (rf.ocr_analysis.status === 'flagged' || rf.ocr_analysis.status === 'needs_review')
+                        );
+                        const ocrReviewed = Boolean(rf.ocr_analysis?.staff_review);
+                        const displayFileName = rf.file_name || rf.requirement_type;
+
+                        const reviewActionNode = ocrNeedsReview ? (
+                          <button
+                            type="button"
+                            disabled={resolvingOcrFileId === rf.id}
+                            onClick={async () => {
+                              setResolvingOcrFileId(rf.id);
+                              try {
+                                const ok = await resolveOcrAlert(rf.id, 'confirmed');
+                                if (ok) {
+                                  setRequirementFiles((prev) =>
+                                    prev.map((item) =>
+                                      item.id === rf.id && item.ocr_analysis
+                                        ? {
+                                            ...item,
+                                            ocr_analysis: {
+                                              ...item.ocr_analysis,
+                                              staff_review: {
+                                                reviewed_by: 'staff',
+                                                reviewed_at: new Date().toISOString(),
+                                                action: 'confirmed',
+                                              },
+                                            },
+                                          }
+                                        : item
+                                    )
+                                  );
+                                  toast.success('OCR document marked as reviewed');
+                                } else {
+                                  toast.error('Failed to mark OCR document as reviewed');
+                                }
+                              } finally {
+                                setResolvingOcrFileId(null);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50/80 hover:bg-emerald-100 text-emerald-700 dark:border-emerald-800 dark:bg-emerald-950/30 dark:text-emerald-300 py-1.5 px-3 font-semibold text-xs whitespace-nowrap transition-[transform,background-color] duration-150 ease-out active:scale-[0.97] disabled:opacity-50 cursor-pointer"
+                            title="Mark OCR review complete"
+                          >
+                            <ShieldCheck className="size-3.5 shrink-0" />
+                            <span>{resolvingOcrFileId === rf.id ? 'Saving...' : 'Mark Reviewed'}</span>
+                          </button>
+                        ) : ocrReviewed ? (
+                          <motion.span
+                            initial={{ opacity: 0, scale: 0.96 }}
+                            animate={{ opacity: 1, scale: 1 }}
+                            transition={{ duration: 0.16, ease: [0.23, 1, 0.32, 1] }}
+                            className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 dark:border-emerald-900/60 dark:bg-emerald-950/30 py-0.5 px-2.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300 whitespace-nowrap"
+                          >
+                            <CheckCircle2 className="size-3 shrink-0" />
+                            <span>Reviewed</span>
+                          </motion.span>
+                        ) : undefined;
+
+                        return (
+                          <div
+                            key={rf.id}
+                            className={`rounded-xl border p-4 space-y-3 transition-[border-color,background-color] duration-200 ease-out ${
+                              ocrNeedsReview
+                                ? 'border-red-300/90 bg-red-50/25 dark:border-red-900/70 dark:bg-red-950/20'
+                                : 'border-border/70 bg-background/90'
+                            }`}
+                          >
+                            {/* Tier 1: Document Identity + Primary Actions */}
+                            <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                              <div className="flex items-start gap-3 min-w-0 flex-1">
+                                <div className="relative size-9 rounded-xl bg-primary/10 text-primary flex items-center justify-center shrink-0">
+                                  <FileText className="size-4" />
+                                  <NotificationBadge
+                                    variant="dot"
+                                    show={ocrNeedsReview}
+                                    position="corner"
+                                    ringClassName="ring-card"
+                                    ariaLabel={ocrNeedsReview ? 'Needs OCR review' : undefined}
+                                  />
+                                </div>
+                                <div className="min-w-0 flex-1">
+                                  <p
+                                    className="text-sm font-semibold text-foreground break-all line-clamp-1 leading-snug"
+                                    title={displayFileName}
+                                  >
+                                    {displayFileName}
+                                  </p>
+                                  <p className="text-xs text-muted-foreground capitalize mt-0.5">
+                                    {rf.requirement_type?.replace(/_/g, ' ')}
+                                  </p>
+                                </div>
+                              </div>
+
+                              <div className="flex items-center gap-2 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setPreviewFile({
+                                      file_id: rf.id,
+                                      file_path: rf.file_path,
+                                      file_name: displayFileName,
+                                      requirement_type: rf.requirement_type,
+                                      uploaded_at: rf.uploaded_at,
+                                      ocr_analysis: rf.ocr_analysis ?? null,
+                                    });
+                                    setPreviewOpen(true);
+                                  }}
+                                  className="inline-flex items-center gap-1.5 py-1.5 px-3 rounded-lg border border-border bg-background hover:bg-muted text-foreground font-semibold text-xs whitespace-nowrap transition-[transform,background-color] duration-150 ease-out active:scale-[0.97] cursor-pointer"
+                                  title="Preview document"
+                                >
+                                  <Eye className="size-3.5 shrink-0" />
+                                  <span>View</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={downloadingFileId === rf.id}
+                                  onClick={() => handleDownloadRequirement(selectedRegistration.id, rf)}
+                                  className="inline-flex items-center gap-1.5 py-1.5 px-3 rounded-lg bg-primary/10 hover:bg-primary/20 text-primary font-semibold text-xs whitespace-nowrap transition-[transform,background-color] duration-150 ease-out active:scale-[0.97] disabled:opacity-50 cursor-pointer"
+                                >
+                                  <Download className="size-3.5 shrink-0" />
+                                  <span>{downloadingFileId === rf.id ? 'Downloading...' : 'Download'}</span>
+                                </button>
+                              </div>
                             </div>
-                            <div className="min-w-0 flex-1">
-                              <p className="font-semibold text-foreground truncate">{rf.file_name || rf.requirement_type}</p>
-                              <p className="text-[11px] text-muted-foreground capitalize">
-                                {rf.requirement_type?.replace(/_/g, ' ')}
-                              </p>
-                            </div>
+
+                            {/* Tier 2 & 3: OCR Status Strip + Review Action + Full-Width Disclosed Diagnostics */}
+                            {rf.ocr_analysis && (
+                              <div className="border-t border-border/50 pt-3">
+                                <OcrAdvisoryBadge
+                                  analysis={rf.ocr_analysis}
+                                  fullWidth
+                                  headerAction={reviewActionNode}
+                                />
+                              </div>
+                            )}
                           </div>
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setPreviewFile({
-                                  file_id: rf.id,
-                                  file_path: rf.file_path,
-                                  file_name: rf.file_name || rf.requirement_type,
-                                  requirement_type: rf.requirement_type,
-                                  uploaded_at: rf.uploaded_at,
-                                });
-                                setPreviewOpen(true);
-                              }}
-                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-border bg-background hover:bg-muted text-foreground font-semibold text-xs transition-colors active:scale-95"
-                              title="Preview document"
-                            >
-                              <Eye className="size-3.5" />
-                              <span>View</span>
-                            </button>
-                            <button
-                              type="button"
-                              disabled={downloadingFileId === rf.id}
-                              onClick={() => handleDownloadRequirement(selectedRegistration.id, rf)}
-                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-primary/10 hover:bg-primary/20 text-primary font-semibold text-xs transition-colors active:scale-95 disabled:opacity-50"
-                            >
-                              <Download className="size-3.5" />
-                              <span>{downloadingFileId === rf.id ? 'Downloading...' : 'Download'}</span>
-                            </button>
-                          </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
                 </div>
@@ -931,6 +1154,25 @@ export default function RegistrationsPage() {
           if (!open) setPreviewFile(null);
         }}
         traineeId={selectedRegistration?.id}
+        onOcrReviewed={(fileId) => {
+          setRequirementFiles((prev) =>
+            prev.map((item) =>
+              item.id === fileId && item.ocr_analysis
+                ? {
+                    ...item,
+                    ocr_analysis: {
+                      ...item.ocr_analysis,
+                      staff_review: {
+                        reviewed_by: 'staff',
+                        reviewed_at: new Date().toISOString(),
+                        action: 'confirmed',
+                      },
+                    },
+                  }
+                : item
+            )
+          );
+        }}
       />
     </DashboardLayout>
   );

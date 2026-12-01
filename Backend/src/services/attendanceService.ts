@@ -23,6 +23,11 @@ import {
   getPHTDateComponents,
   calculateDateRangeInPHT,
 } from '@/lib/timezone';
+import { mergeAttendanceCvVerification } from '@/lib/cvVerification';
+import type {
+  AttendanceCvVerification,
+  SessionCvVerification,
+} from '@/types/advisory';
 
 // ---------------------------------------------------------------------------
 // Shared interfaces
@@ -51,6 +56,7 @@ export interface Attendance {
   gps_accuracy?: number;
   gps_address?: string;
   device_info?: Record<string, unknown>;
+  cv_verification?: AttendanceCvVerification | null;
   submission_method?: 'self_service' | 'manual' | 'qr_scan';
   attempt_number?: number;
   verified_by?: string;
@@ -134,6 +140,7 @@ export interface SubmitAttendanceData {
   gps_accuracy?: number;
   gps_address?: string;
   device_info?: Record<string, unknown>;
+  cv_verification?: SessionCvVerification | null;
   tenant_id?: string;
 }
 
@@ -239,11 +246,15 @@ class AttendanceService {
     tenantId?: string,
     dateFilter?: string
   ) {
+    const sessionJoin = dateFilter
+      ? 'session:program_sessions!inner(id, title, session_date, start_time, end_time, program_id, program:programs(id, name))'
+      : 'session:program_sessions(id, title, session_date, start_time, end_time, program_id, program:programs(id, name))';
+
     let query = supabaseAdmin
       .from('attendance')
       .select(`
         *,
-        session:program_sessions(id, title, session_date, start_time, end_time, program_id, program:programs(id, name))
+        ${sessionJoin}
       `)
       .eq('trainee_id', traineeId);
 
@@ -252,18 +263,17 @@ class AttendanceService {
     }
 
     // Date filter: match sessions on that specific date
-
-if (dateFilter) {
+    if (dateFilter) {
       query = query.eq('session.session_date', dateFilter);
     }
 
-    query = query.order('created_at', { ascending: false });
+    query = query
+      .order('updated_at', { ascending: false })
+      .order('created_at', { ascending: false });
 
     const { data, error } = await query;
     if (error) throw error;
 
-    // When dateFilter is active, Supabase may return rows with null session
-    // (because the join filter excludes non-matching sessions). Remove those.
     if (dateFilter) {
       return (data || []).filter((row: any) => row.session !== null);
     }
@@ -750,20 +760,45 @@ const computedSessionStatus: 'present' | 'late' = isLate ? 'late' : 'present';
     const nowIso = new Date().toISOString();
 
     // Fetch existing record to handle upsert correctly
+    let existing: Record<string, any> | null = null;
+    {
+      const { data: existingWithCv, error: existingErr } = await supabaseAdmin
+        .from('attendance')
+        .select('id, attempt_number, morning_status, afternoon_status, late_duration_minutes, gps_lat, gps_lng, gps_accuracy, gps_address, device_info, cv_verification')
+        .eq('session_id', data.session_id)
+        .eq('trainee_id', data.trainee_id)
+        .maybeSingle();
 
-const { data: existing } = await supabaseAdmin
-      .from('attendance')
-      .select('id, attempt_number, morning_status, afternoon_status, late_duration_minutes, gps_lat, gps_lng, gps_accuracy, gps_address')
-      .eq('session_id', data.session_id)
-      .eq('trainee_id', data.trainee_id)
-      .maybeSingle();
+      if (existingErr && /cv_verification/i.test(existingErr.message || '')) {
+        const { data: existingLegacy } = await supabaseAdmin
+          .from('attendance')
+          .select('id, attempt_number, morning_status, afternoon_status, late_duration_minutes, gps_lat, gps_lng, gps_accuracy, gps_address, device_info')
+          .eq('session_id', data.session_id)
+          .eq('trainee_id', data.trainee_id)
+          .maybeSingle();
+        existing = existingLegacy;
+      } else {
+        existing = existingWithCv;
+      }
+    }
 
     const currentAttempt = (existing?.attempt_number ?? 0) + 1;
     const hasIncomingGps = data.gps_lat != null && data.gps_lng != null;
 
+    // Merge optional advisory Computer Vision verification without overwriting the opposite session
+    const existingCv =
+      (existing?.cv_verification as AttendanceCvVerification | null | undefined) ??
+      ((existing?.device_info as Record<string, unknown> | null | undefined)?._cv_advisory as
+        | AttendanceCvVerification
+        | null
+        | undefined);
+    const mergedCv = data.cv_verification
+      ? mergeAttendanceCvVerification(existingCv, data.session_label, data.cv_verification)
+      : existingCv ?? null;
+
     // Build update payload — only touch this session_label's columns
     // Preserve prior session GPS when a subsequent upsert omits coordinates
-const updatePayload: Record<string, unknown> = {
+    const updatePayload: Record<string, unknown> = {
       session_id:        data.session_id,
       trainee_id:        data.trainee_id,
       submission_method: 'self_service',
@@ -773,6 +808,7 @@ const updatePayload: Record<string, unknown> = {
       gps_accuracy:      hasIncomingGps ? (data.gps_accuracy ?? null) : (existing?.gps_accuracy ?? null),
       gps_address:       hasIncomingGps ? (data.gps_address ?? null) : (existing?.gps_address ?? null),
       device_info:       data.device_info  ?? null,
+      ...(mergedCv ? { cv_verification: mergedCv } : {}),
       ...(data.tenant_id ? { tenant_id: data.tenant_id } : {}),
     };
 
@@ -832,11 +868,27 @@ const updatePayload: Record<string, unknown> = {
       updatePayload.status = 'pending';
     }
 
-const { data: result, error } = await supabaseAdmin
+    let { data: result, error } = await supabaseAdmin
       .from('attendance')
       .upsert(updatePayload, { onConflict: 'session_id,trainee_id', ignoreDuplicates: false })
       .select('*')
       .single();
+
+    // Graceful fallback if migration 018 (cv_verification column) has not yet been applied
+    if (error && mergedCv && /cv_verification/i.test(error.message || '')) {
+      const { cv_verification: _omit, ...fallbackPayload } = updatePayload;
+      fallbackPayload.device_info = {
+        ...((data.device_info as Record<string, unknown>) ?? {}),
+        _cv_advisory: mergedCv,
+      };
+      const retry = await supabaseAdmin
+        .from('attendance')
+        .upsert(fallbackPayload, { onConflict: 'session_id,trainee_id', ignoreDuplicates: false })
+        .select('*')
+        .single();
+      result = retry.data;
+      error = retry.error;
+    }
 
     if (error) throw error;
     return result as Attendance;
@@ -906,12 +958,15 @@ let attQuery = supabaseAdmin
     const { data: attRecords, error: attErr } = await attQuery;
     if (attErr) throw attErr;
 
-    // Index attendance by session_date
-
+    // Index attendance by session_date (prefer the most recently updated row if multiple exist)
     const attByDate = new Map<string, any>();
     for (const rec of attRecords || []) {
       const sd = (rec.session as any)?.session_date;
-      if (sd) attByDate.set(sd, rec);
+      if (!sd) continue;
+      const prev = attByDate.get(sd);
+      if (!prev || String(rec.updated_at || '') >= String(prev.updated_at || '')) {
+        attByDate.set(sd, rec);
+      }
     }
 
     // Fetch sessions that exist for this program in the month
@@ -960,26 +1015,27 @@ const result: CalendarDayData[] = [];
         continue;
       }
 
-if (isWeekend(dayStr)) {
-        result.push({ date: dayStr, status: 'weekend' });
-        continue;
-      }
-
-if (holidaySet.has(dayStr)) {
-        result.push({ date: dayStr, status: 'holiday' });
-        continue;
-      }
-
-const record = attByDate.get(dayStr);
+      // Always surface real attendance records even on weekend/holiday makeup sessions
+      const record = attByDate.get(dayStr);
       if (record) {
         const s = record.status as CalendarDayStatus;
         result.push({ date: dayStr, status: s, record });
         continue;
       }
 
-if (sessionDates.has(dayStr)) {
-        // Session exists but no attendance recorded yet — treat as pending
+      if (holidaySet.has(dayStr)) {
+        result.push({ date: dayStr, status: 'holiday' });
+        continue;
+      }
+
+      if (sessionDates.has(dayStr)) {
+        // Explicit session scheduled (including weekend classes) with no record yet
         result.push({ date: dayStr, status: 'pending' });
+        continue;
+      }
+
+      if (isWeekend(dayStr)) {
+        result.push({ date: dayStr, status: 'weekend' });
         continue;
       }
 

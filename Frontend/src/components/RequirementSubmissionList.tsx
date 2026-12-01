@@ -30,11 +30,13 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from './ui/alert-dialog';
-import { AlertCircle, RefreshCw, ChevronLeft, ChevronRight, Eye } from 'lucide-react';
+import { AlertCircle, CheckCircle2, FileWarning, RefreshCw, ChevronLeft, ChevronRight, Eye } from 'lucide-react';
 import { useRequirementSubmissions } from '../hooks/useRequirementSubmissions';
 import type { RequirementSubmission, RequirementSubmissionStatus, PaginationInfo } from '../types/requirements';
 import { formatDateDisplay } from '../utils/dateFormat';
 import { cn } from './ui/utils';
+import { OcrAdvisoryBadge } from './requirements/OcrAdvisoryBadge';
+import { NotificationBadge } from './ui/notification-badge';
 
 /**
  * RequirementSubmissionList Component
@@ -112,6 +114,7 @@ export function RequirementSubmissionList({
   const [rejectionReason, setRejectionReason] = useState('');
   const [selectedSubmissionId, setSelectedSubmissionId] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [ocrReviewOnly, setOcrReviewOnly] = useState(false);
 
   // Fetch data from hook
   const {
@@ -129,6 +132,27 @@ export function RequirementSubmissionList({
     page: currentPage,
     limit: 20,
   });
+
+  const unreviewedOcrCount = useMemo(
+    () =>
+      submissions.filter(
+        (s) =>
+          s.ocrAnalysis &&
+          !s.ocrAnalysis.staff_review &&
+          (s.ocrAnalysis.status === 'flagged' || s.ocrAnalysis.status === 'needs_review')
+      ).length,
+    [submissions]
+  );
+
+  const visibleSubmissions = useMemo(() => {
+    if (!ocrReviewOnly) return submissions;
+    return submissions.filter(
+      (s) =>
+        s.ocrAnalysis &&
+        !s.ocrAnalysis.staff_review &&
+        (s.ocrAnalysis.status === 'flagged' || s.ocrAnalysis.status === 'needs_review')
+    );
+  }, [submissions, ocrReviewOnly]);
 
   // Handle reject action - show dialog
   const handleRejectClick = (submissionId: string) => {
@@ -306,8 +330,30 @@ export function RequirementSubmissionList({
             </div>
           </div>
 
-          {/* Refresh Button */}
-          <div className="flex justify-end">
+          {/* Refresh & OCR Review Filter Buttons */}
+          <div className="flex items-center justify-end gap-2 flex-wrap">
+            {(unreviewedOcrCount > 0 || ocrReviewOnly) && (
+              <Button
+                type="button"
+                onClick={() => setOcrReviewOnly((prev) => !prev)}
+                variant={ocrReviewOnly ? 'destructive' : 'outline'}
+                size="sm"
+                className={cn(
+                  'gap-1.5 py-2 px-3.5 text-xs',
+                  !ocrReviewOnly && unreviewedOcrCount > 0 && 'border-red-300 text-red-700 hover:bg-red-50 dark:border-red-900/70 dark:text-red-300'
+                )}
+              >
+                <FileWarning className="size-3.5" />
+                <span>Needs OCR Review</span>
+                <NotificationBadge
+                  variant="count"
+                  count={unreviewedOcrCount}
+                  size="sm"
+                  position="inline"
+                  ringClassName={ocrReviewOnly ? 'ring-destructive' : 'ring-background'}
+                />
+              </Button>
+            )}
             <Button
               onClick={() => refetch()}
               variant="outline"
@@ -325,9 +371,11 @@ export function RequirementSubmissionList({
         <div className="border rounded-lg overflow-hidden">
           {isLoading ? (
             <SubmissionTableSkeleton />
-          ) : submissions.length === 0 ? (
+          ) : visibleSubmissions.length === 0 ? (
             <div className="p-8 text-center">
-              <p className="text-muted-foreground">No submissions found</p>
+              <p className="text-muted-foreground">
+                {ocrReviewOnly ? 'No submissions currently need OCR review' : 'No submissions found'}
+              </p>
             </div>
           ) : (
             <Table>
@@ -341,7 +389,7 @@ export function RequirementSubmissionList({
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {submissions.map((submission) => (
+                {visibleSubmissions.map((submission) => (
                   <SubmissionRow
                     key={submission.id}
                     submission={submission}
@@ -359,17 +407,18 @@ export function RequirementSubmissionList({
 
         {/* Pagination */}
         {!isLoading && submissions.length > 0 && (
-          <div className="flex items-center justify-between pt-4">
-            <div className="text-sm text-muted-foreground">
+          <div className="flex flex-col gap-3 border-t pt-4 sm:flex-row sm:items-center sm:justify-between">
+            <p className="text-center text-xs text-muted-foreground sm:text-left sm:whitespace-nowrap">
               Page {pagination.page} • Showing {submissions.length} of {pagination.total} submissions
-            </div>
-            <div className="flex gap-2">
+            </p>
+            <div className="flex items-center justify-center gap-1.5 sm:justify-end">
               <Button
                 onClick={handlePrevPage}
                 disabled={currentPage === 1 || isLoading}
                 variant="outline"
                 size="sm"
                 aria-label="Previous page"
+                className="h-9 gap-1.5 px-3 py-2 text-sm shadow-2xs hover:border-primary/30 has-[>svg]:pl-3 has-[>svg]:pr-3.5"
               >
                 <ChevronLeft className="h-4 w-4" />
                 Previous
@@ -380,6 +429,7 @@ export function RequirementSubmissionList({
                 variant="outline"
                 size="sm"
                 aria-label="Next page"
+                className="h-9 gap-1.5 px-3 py-2 text-sm shadow-2xs hover:border-primary/30 has-[>svg]:pl-3.5 has-[>svg]:pr-3"
               >
                 Next
                 <ChevronRight className="h-4 w-4" />
@@ -434,20 +484,56 @@ function SubmissionRow({
     ? formatDateDisplay(submission.verifiedAt)
     : '—';
 
+  const needsOcrReview = Boolean(
+    submission.ocrAnalysis &&
+      !submission.ocrAnalysis.staff_review &&
+      (submission.ocrAnalysis.status === 'flagged' ||
+        submission.ocrAnalysis.status === 'needs_review')
+  );
+
   return (
-    <TableRow className="hover:bg-muted/50">
-      <TableCell className="font-medium">{submission.traineeName}</TableCell>
+    <TableRow
+      className={cn(
+        'hover:bg-muted/50',
+        needsOcrReview && 'bg-red-50/30 dark:bg-red-950/15'
+      )}
+    >
+      <TableCell className="font-medium">
+        <div className="flex items-center gap-2">
+          <NotificationBadge
+            variant="dot"
+            show={needsOcrReview}
+            position="inline"
+            ringClassName="ring-card"
+            ariaLabel={needsOcrReview ? 'Needs OCR review' : undefined}
+          />
+          <span>{submission.traineeName}</span>
+        </div>
+      </TableCell>
       <TableCell>
-        <Badge
-          className={cn(
-            'border font-medium',
-            statusStyle.bgColor,
-            statusStyle.textColor
+        <div className="flex flex-col items-start gap-1.5">
+          <Badge
+            className={cn(
+              'border font-medium',
+              statusStyle.bgColor,
+              statusStyle.textColor
+            )}
+            variant="outline"
+          >
+            {statusStyle.label}
+          </Badge>
+          {submission.ocrAnalysis && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <OcrAdvisoryBadge analysis={submission.ocrAnalysis} />
+              {submission.ocrAnalysis.staff_review && (
+                <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 dark:border-emerald-900/60 dark:bg-emerald-950/30 py-0.5 px-2 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+                  <CheckCircle2 className="size-3" />
+                  Reviewed
+                </span>
+              )}
+            </div>
           )}
-          variant="outline"
-        >
-          {statusStyle.label}
-        </Badge>
+        </div>
       </TableCell>
       <TableCell className="text-sm text-muted-foreground">{submittedDate}</TableCell>
       <TableCell className="text-sm text-muted-foreground">{verifiedDate}</TableCell>

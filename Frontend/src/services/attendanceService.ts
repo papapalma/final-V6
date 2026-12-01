@@ -1,4 +1,8 @@
-import { api, apiClient, ApiResponse } from './api';
+import { api, ApiResponse } from './api';
+import type {
+  AttendanceCvVerification,
+  CvFaceVerificationConfig,
+} from '../types/advisory';
 
 // =============================================================================
 // Existing interfaces (preserved exactly)
@@ -95,7 +99,8 @@ export interface AttendanceRecord extends Attendance {
   gps_address?: string;
 
   // Device & submission metadata
-  device_info?: DeviceInfo;
+  device_info?: DeviceInfo & { _cv_advisory?: AttendanceCvVerification };
+  cv_verification?: AttendanceCvVerification | null;
   submission_method?: 'self_service' | 'manual' | 'qr_scan';
   attempt_number?: number;
 
@@ -134,6 +139,7 @@ export interface AttendanceWindowStatus {
   afternoon_open?: string | null;
   afternoon_close?: string | null;
   afternoon_late_threshold?: number | null;
+  cv_face_verification?: CvFaceVerificationConfig;
 }
 
 export interface AttendanceSchedule {
@@ -287,7 +293,11 @@ class AttendanceService {
    * @param yearMonth - e.g. "2025-01"
    */
   async getCalendarMonth(yearMonth: string): Promise<ApiResponse<CalendarDayData[]>> {
-    return api.get<CalendarDayData[]>('/attendance/submit', { month: yearMonth });
+    return api.get<CalendarDayData[]>(
+      '/attendance/submit',
+      { month: yearMonth },
+      { headers: { 'X-Skip-Cache': '1' } }
+    );
   }
 
   /**
@@ -295,7 +305,11 @@ class AttendanceService {
    * Polls every 30 seconds on the calendar page.
    */
   async getWindowStatus(): Promise<ApiResponse<AttendanceWindowStatus>> {
-    return api.get<AttendanceWindowStatus>('/attendance/submit', { window: 'true' });
+    return api.get<AttendanceWindowStatus>(
+      '/attendance/submit',
+      { window: 'true' },
+      { headers: { 'X-Skip-Cache': '1' } }
+    );
   }
 
   /**
@@ -303,12 +317,7 @@ class AttendanceService {
    * Pass a pre-built FormData — axios sets the Content-Type boundary automatically.
    */
   async submitAttendance(formData: FormData): Promise<ApiResponse<AttendanceRecord>> {
-    const response = await apiClient.post<ApiResponse<AttendanceRecord>>(
-      '/attendance/submit',
-      formData,
-      // Do NOT set Content-Type — let the browser set it with the correct boundary
-    );
-    return response.data;
+    return api.post<AttendanceRecord>('/attendance/submit', formData);
   }
 
   /**
@@ -316,7 +325,11 @@ class AttendanceService {
    * Used by the AttendanceDetailsPage.
    */
   async getMyAttendanceByDate(date: string): Promise<ApiResponse<AttendanceRecord[]>> {
-    return api.get<AttendanceRecord[]>('/attendance/me', { date });
+    return api.get<AttendanceRecord[]>(
+      '/attendance/me',
+      { date },
+      { headers: { 'X-Skip-Cache': '1' } }
+    );
   }
 
   /**

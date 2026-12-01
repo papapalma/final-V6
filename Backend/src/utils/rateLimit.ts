@@ -7,6 +7,8 @@
  * store such as Redis or Supabase.
  */
 
+import { NextResponse } from 'next/server';
+
 interface RateLimitEntry {
   count: number;
   resetAt: number; // epoch ms
@@ -38,7 +40,11 @@ export interface RateLimitOptions {
  * @returns `null` when the request is allowed, or a `Response` (429) when
  *          the limit has been exceeded.
  */
-export function checkRateLimit(key: string, options: RateLimitOptions): Response | null {
+export function checkRateLimit(key: string, options: RateLimitOptions): NextResponse | null {
+  if (isRateLimitDisabled()) {
+    return null;
+  }
+
   const now = Date.now();
   const entry = store.get(key);
 
@@ -51,7 +57,7 @@ export function checkRateLimit(key: string, options: RateLimitOptions): Response
 
   if (entry.count > options.limit) {
     const retryAfter = Math.ceil((entry.resetAt - now) / 1000);
-    return new Response(
+    return new NextResponse(
       JSON.stringify({
         success: false,
         error: 'Too many requests. Please try again later.',
@@ -90,9 +96,23 @@ export function resetRateLimitStore(): void {
 }
 
 /**
- * Check if authentication rate limiting is disabled.
- * Defaults to true (disabled) unless explicitly set to 'false'.
+ * Check if API rate limiting and lockouts are disabled globally.
+ * Controlled via `DISABLE_RATE_LIMIT` in `.env` (defaults to true — disabled
+ * unless explicitly set to 'false'). Falls back to legacy `DISABLE_AUTH_RATE_LIMIT`.
+ */
+export function isRateLimitDisabled(): boolean {
+  if (process.env.DISABLE_RATE_LIMIT !== undefined) {
+    return process.env.DISABLE_RATE_LIMIT !== 'false';
+  }
+  if (process.env.DISABLE_AUTH_RATE_LIMIT !== undefined) {
+    return process.env.DISABLE_AUTH_RATE_LIMIT !== 'false';
+  }
+  return true;
+}
+
+/**
+ * Backwards-compatible alias for auth rate limiting and lockout checks.
  */
 export function isAuthRateLimitDisabled(): boolean {
-  return process.env.DISABLE_AUTH_RATE_LIMIT !== 'false';
+  return isRateLimitDisabled();
 }

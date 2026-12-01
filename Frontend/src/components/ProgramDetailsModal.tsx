@@ -6,6 +6,8 @@ import {
 import { Badge } from './ui/badge';
 import { Button } from './ui/button';
 import { Skeleton } from './ui/skeleton';
+import { NotificationBadge, formatBadgeAriaLabel } from './ui/notification-badge';
+import { useReviewAlerts } from '../contexts/ReviewAlertsContext';
 import {
   GraduationCap, Calendar, Clock, Award, User, BarChart3, Share2, Check, Copy, Loader,
   CalendarDays, ExternalLink, Trash2, X, Users,
@@ -30,6 +32,8 @@ export default function ProgramDetailsModal({
   program, open, onOpenChange, onEdit, canManage,
 }: ProgramDetailsModalProps) {
   const navigate = useNavigate();
+  const { cvByProgram } = useReviewAlerts();
+  const programCvAlertCount = program ? (cvByProgram[program.id] ?? 0) : 0;
   const [sessions, setSessions] = useState<ProgramSession[]>([]);
   const [stats, setStats] = useState<AttendanceStats | null>(null);
   const [enrollments, setEnrollments] = useState<Enrollment[]>([]);
@@ -510,7 +514,24 @@ export default function ProgramDetailsModal({
                 </div>
 
                 {/* Attendance card */}
-                <div className="group relative rounded-xl border bg-muted/30 p-4 transition-colors hover:bg-emerald-50/50 hover:border-emerald-300 dark:hover:bg-emerald-900/20">
+                <div
+                  className={`group relative rounded-xl border p-4 transition-colors ${
+                    programCvAlertCount > 0
+                      ? 'border-red-300 bg-red-50/30 hover:bg-red-50/50 dark:border-red-900/70 dark:bg-red-950/20'
+                      : 'bg-muted/30 hover:bg-emerald-50/50 hover:border-emerald-300 dark:hover:bg-emerald-900/20'
+                  }`}
+                >
+                  <NotificationBadge
+                    variant="count"
+                    count={programCvAlertCount}
+                    position="corner"
+                    ringClassName="ring-background"
+                    ariaLabel={
+                      programCvAlertCount > 0
+                        ? formatBadgeAriaLabel('Attendance', programCvAlertCount, 'CV review needed', 'CV reviews needed')
+                        : undefined
+                    }
+                  />
                   <div className="flex items-center gap-2 mb-1">
                     <Check className="size-4 text-emerald-600 dark:text-emerald-400" />
                     <span className="text-sm font-medium">Attendance</span>
@@ -525,20 +546,32 @@ export default function ProgramDetailsModal({
                     )}
                   </div>
                   <p className="text-xs text-muted-foreground mt-0.5">
-                    {stats ? `${stats.present + stats.late} of ${stats.total} records` : 'manage attendance'}
+                    {programCvAlertCount > 0
+                      ? `${programCvAlertCount} selfie${programCvAlertCount === 1 ? '' : 's'} needing CV review`
+                      : stats
+                        ? `${stats.present + stats.late} of ${stats.total} records`
+                        : 'manage attendance'}
                   </p>
 
                   <button
                     onClick={() => {
                       onOpenChange(false);
-                      navigate(`/programs/${program.id}/attendance`);
+                      navigate(
+                        programCvAlertCount > 0
+                          ? `/programs/${program.id}/attendance?filter=review&tab=records`
+                          : `/programs/${program.id}/attendance`
+                      );
                     }}
                     className="absolute inset-0 flex items-end justify-end p-3 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity cursor-pointer"
-                    aria-label="Manage program attendance"
+                    aria-label={
+                      programCvAlertCount > 0
+                        ? formatBadgeAriaLabel('Manage program attendance', programCvAlertCount, 'CV review needed', 'CV reviews needed')
+                        : 'Manage program attendance'
+                    }
                   >
                     <span className="flex items-center gap-1 text-xs font-medium text-emerald-700 dark:text-emerald-300 bg-emerald-100/80 dark:bg-emerald-900/40 px-2.5 py-1 rounded-full">
                       <ExternalLink className="size-3" />
-                      Open Attendance
+                      {programCvAlertCount > 0 ? 'Review CV Alerts' : 'Open Attendance'}
                     </span>
                   </button>
                 </div>
@@ -553,11 +586,22 @@ export default function ProgramDetailsModal({
                   className="flex-1 gap-2 py-2.5 px-4"
                   onClick={() => {
                     onOpenChange(false);
-                    navigate(`/programs/${program.id}/attendance`);
+                    navigate(
+                      programCvAlertCount > 0
+                        ? `/programs/${program.id}/attendance?filter=review&tab=records`
+                        : `/programs/${program.id}/attendance`
+                    );
                   }}
                 >
                   <CalendarDays className="size-4" />
-                  Manage Attendance
+                  <span>Manage Attendance</span>
+                  <NotificationBadge
+                    variant="count"
+                    count={programCvAlertCount}
+                    size="sm"
+                    position="inline"
+                    ringClassName="ring-background"
+                  />
                 </Button>
                 {onEdit && (
                   <Button

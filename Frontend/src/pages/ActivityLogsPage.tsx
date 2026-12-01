@@ -88,13 +88,13 @@ const moduleColors: Record<string, string> = {
 
 export default function ActivityLogsPage() {
   const { hasPermission, user } = useAuth();
-  
+
   if (!hasPermission('canViewActivityLogs')) {
     return <Navigate to="/" state={{ openLogin: true }} replace />;
   }
-  
+
   const isSuperAdmin = user?.role === 'super_admin';
-  
+
   const [allLogs, setAllLogs] = useState<ActivityLog[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
@@ -142,7 +142,7 @@ export default function ActivityLogsPage() {
     const totalActions = allLogs.length;
     const uniqueUsers = new Set(allLogs.map(log => log.userId)).size;
     const actionsByModule: Record<string, number> = {};
-    
+
     allLogs.forEach(log => {
       const module = log.module || 'Unknown';
       actionsByModule[module] = (actionsByModule[module] || 0) + 1;
@@ -357,8 +357,8 @@ export default function ActivityLogsPage() {
             <div>
               <h2 className="text-xl md:text-2xl font-bold">Activity Logs</h2>
               <p className="text-sm text-muted-foreground mt-0.5">
-                {isSuperAdmin 
-                  ? 'Monitor all system activities across all tenants' 
+                {isSuperAdmin
+                  ? 'Monitor all system activities across all tenants'
                   : 'Monitor all system activities and user actions'}
               </p>
             </div>
@@ -368,7 +368,7 @@ export default function ActivityLogsPage() {
               </Badge>
             )}
           </div>
-          
+
           {/* Action Buttons - Grid on Mobile, Flex on Desktop */}
           <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:gap-2">
             <Button variant="outline" size="sm" onClick={handleRefresh} disabled={loading} className="w-full sm:w-auto text-xs sm:text-sm h-9">
@@ -459,7 +459,7 @@ export default function ActivityLogsPage() {
               className="pl-10 w-full text-sm"
             />
           </div>
-          
+
           {/* Filter Selects - Mobile Stacked, Desktop Grid */}
           <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-2">
             <Select value={selectedAction} onValueChange={(value: any) => setSelectedAction(value)}>
@@ -545,10 +545,10 @@ export default function ActivityLogsPage() {
               className="w-full text-xs sm:text-sm"
               title="End date"
             />
-            <Button 
-              variant="outline" 
+            <Button
+              variant="outline"
               size="sm"
-              onClick={handleResetFilters} 
+              onClick={handleResetFilters}
               title="Reset all filters"
               className="w-full text-xs sm:text-sm"
             >
@@ -601,8 +601,8 @@ export default function ActivityLogsPage() {
                           </TableCell>
                           {isSuperAdmin && (
                             <TableCell>
-                              <Badge 
-                                variant="outline" 
+                              <Badge
+                                variant="outline"
                                 className="text-xs"
                               >
                                 {log.scope === 'platform' ? '🌐' : '🏢'}
@@ -664,15 +664,15 @@ export default function ActivityLogsPage() {
                     >
                       {/* Action and Module */}
                       <div className="flex items-center gap-2 mb-2 flex-wrap">
-                        <Badge 
-                          variant="outline" 
+                        <Badge
+                          variant="outline"
                           className={`text-xs whitespace-nowrap ${actionColors[log.action] || 'bg-gray-500/10 text-gray-500'}`}
                         >
                           <ActionIcon className="mr-1 size-3" />
                           {log.action}
                         </Badge>
-                        <Badge 
-                          variant="outline" 
+                        <Badge
+                          variant="outline"
                           className={`text-xs whitespace-nowrap ${moduleColors[log.module] || 'bg-gray-500/10 text-gray-700'}`}
                         >
                           {log.module}
@@ -695,18 +695,18 @@ export default function ActivityLogsPage() {
             {/* Pagination Controls */}
             {totalPages > 1 && (
               <div className="flex flex-col gap-3 border-t pt-4 sm:flex-row sm:items-center sm:justify-between">
-                <p className="text-center text-xs text-muted-foreground sm:text-left">
+                <p className="text-center text-xs text-muted-foreground sm:text-left sm:whitespace-nowrap">
                   Showing {startIndex + 1} to {Math.min(startIndex + rowsPerPage, filteredLogs.length)} of {filteredLogs.length} logs
                 </p>
                 <Pagination className="w-full sm:w-auto">
-                  <PaginationContent className="flex-wrap justify-center gap-1 sm:justify-end">
+                  <PaginationContent className="sm:justify-end">
                     <PaginationItem>
-                      <PaginationPrevious 
+                      <PaginationPrevious
                         onClick={() => setCurrentPage(prev => Math.max(1, prev - 1))}
                         className={currentPage === 1 ? 'pointer-events-none opacity-50' : 'cursor-pointer'}
                       />
                     </PaginationItem>
-                    
+
                     {/* Show page numbers */}
                     {Array.from({ length: totalPages }, (_, i) => i + 1).map(page => {
                       // Show first page, last page, current page, and adjacent pages
@@ -729,7 +729,7 @@ export default function ActivityLogsPage() {
                           </PaginationItem>
                         );
                       }
-                      
+
                       // Show ellipsis for skipped pages
                       if (
                         (page === currentPage - 2) ||
@@ -741,12 +741,12 @@ export default function ActivityLogsPage() {
                           </PaginationItem>
                         );
                       }
-                      
+
                       return null;
                     })}
-                    
+
                     <PaginationItem>
-                      <PaginationNext 
+                      <PaginationNext
                         onClick={() => setCurrentPage(prev => Math.min(totalPages, prev + 1))}
                         className={currentPage === totalPages ? 'pointer-events-none opacity-50' : 'cursor-pointer'}
                       />
@@ -782,8 +782,8 @@ export default function ActivityLogsPage() {
                     <div>
                       <Label className="text-muted-foreground text-xs font-medium">Scope</Label>
                       <div className="mt-1">
-                        <Badge 
-                          variant="outline" 
+                        <Badge
+                          variant="outline"
                           className={
                             selectedLog.scope === 'platform'
                               ? 'bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 border-indigo-500/20'

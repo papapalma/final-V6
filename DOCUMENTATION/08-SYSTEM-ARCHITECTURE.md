@@ -70,6 +70,7 @@ React 18 + TypeScript
 ├─ Form Validation: React Hook Form + Zod
 ├─ HTTP Client: Axios with interceptors
 ├─ Notifications: Sonner (toast library)
+├─ Computer Vision (On-Device): @vladmandic/face-api (TinyFaceDetector, 68-pt Landmarks, 128-D ResNet via WebGL/WASM with local /models/ weights)
 └─ Date Handling: date-fns (timezone-aware)
 ```
 
@@ -84,7 +85,8 @@ Next.js 16+ (Node.js runtime)
 ├─ Validation: Zod schemas
 ├─ Authentication: JWT + bcryptjs
 ├─ Email: Nodemailer
-├─ Image Processing: Sharp (optimization)
+├─ Image Processing: Sharp (optimization, Laplacian blur detection & OCR preprocessing)
+├─ Document OCR (Offline): tesseract.js (WASM) + local eng.traineddata.gz
 ├─ WebSocket: Socket.io (optional for real-time)
 └─ Rate Limiting: express-rate-limit
 ```
@@ -821,7 +823,12 @@ Nodemailer sends via SMTP
 Email arrives in inbox
 ```
 
-#### Image Processing (Sharp)
+#### Image Processing (Sharp) & Local Emerging Tech (CV + OCR)
+
+BMDC 1.1 incorporates two 100% local, zero-API-cost, passive/advisory emerging-technology modules gated per tenant via `feature_flags`:
+
+- **Module A — On-Device Computer Vision (`cv_face_verification`):** Inside `CameraModal.tsx`, `@vladmandic/face-api` runs TinyFaceDetector + 68-point facial landmark tracking (Eye Aspect Ratio blink and head-yaw liveness cues) and computes an ephemeral 128-D ResNet descriptor compared in-memory against the trainee's approved `photo_path`. Descriptors are zero-filled immediately after scalar similarity scoring (RA 10173 zero-template storage), and only non-biometric advisory metadata is stored in `attendance.cv_verification` (JSONB).
+- **Module B — Offline Document Intelligence (`ocr_document_screening`):** On requirement image upload (`POST /api/trainees/[id]/requirements`), `documentOcrService.ts` runs `sharp` 3x3 Laplacian variance blur/blank detection, contrast/sharpen enhancement, local `tesseract.js` WASM OCR (`Backend/assets/tessdata/eng.traineddata.gz`), BMDC 7-requirement keyword verification, fuzzy Levenshtein trainee-name matching, and `id_pictures` white-background checks. Results are saved to `training_requirement_files.ocr_analysis` (JSONB). PDFs are safely tagged `skipped_pdf` for manual review.
 
 ```
 When to Process Images:

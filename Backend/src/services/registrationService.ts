@@ -196,7 +196,7 @@ export class RegistrationService {
     // Look up any existing trainee record for (tenant_id, email) in the 3NF trainees table
     const { data: existingTrainee, error: existingTraineeError } = await supabaseAdmin
       .from('trainees')
-      .select('id, user_id, registration_status, status, qr_code')
+      .select('id, user_id, registration_status, status, qr_code, deleted_at')
       .eq('email', data.email.toLowerCase())
       .eq('tenant_id', tenantId)
       .maybeSingle();
@@ -209,7 +209,7 @@ export class RegistrationService {
     console.log('[RegistrationService] Existing trainee registration found:', existingTrainee);
 
     if (existingTrainee) {
-      if (existingTrainee.registration_status === 'pending') {
+      if (!existingTrainee.deleted_at && existingTrainee.registration_status === 'pending') {
         throw new ConflictError(
           isExistingTrainee
             ? 'You already have a pending application for a program. Please wait for administrator review.'
@@ -374,6 +374,7 @@ export class RegistrationService {
           registration_reviewed_by: null,
           registration_reviewed_at: null,
           status: 'inactive', // Required by enforce_trainee_status_consistency while registration_status != 'completed'
+          deleted_at: null, // Restore soft-deleted trainee row on re-enrollment
         })
         .eq('id', existingTrainee.id)
         .select()
@@ -910,6 +911,7 @@ export class RegistrationService {
         registration_status: 'completed',
         user_id: user.id,
         status: 'active',
+        deleted_at: null, // Ensure approved trainee is not hidden by a prior soft-delete
       })
       .eq('id', id);
 

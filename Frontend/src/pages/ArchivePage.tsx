@@ -556,9 +556,14 @@ export default function ArchivePage() {
 
                 {/* Pagination */}
                 {pagination && pagination.totalPages > 1 && (
-                  <div className="mt-6 flex justify-center">
-                    <Pagination>
-                      <PaginationContent>
+                  <div className="mt-6 flex flex-col gap-3 border-t pt-4 sm:flex-row sm:items-center sm:justify-between">
+                    <p className="text-center text-xs text-muted-foreground sm:text-left sm:whitespace-nowrap">
+                      Showing {(pagination.page - 1) * pagination.limit + 1} to{' '}
+                      {Math.min(pagination.page * pagination.limit, pagination.total)} of{' '}
+                      {pagination.total} items
+                    </p>
+                    <Pagination className="w-full sm:w-auto">
+                      <PaginationContent className="sm:justify-end">
                         <PaginationItem>
                           <PaginationPrevious
                             onClick={() => pagination.page > 1 && handlePageChange(pagination.page - 1)}

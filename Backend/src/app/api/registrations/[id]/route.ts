@@ -6,6 +6,7 @@ import { reviewRegistrationSchema } from '@/utils/validators';
 import { successResponse, errorResponse } from '@/utils/responses';
 import { withErrorHandler } from '@/middleware/errorHandler';
 import { activityLogService } from '@/services/activityLogService';
+import { resolveTraineeOcrAlerts } from '@/services/reviewAlertService';
 import { handleOptionsRequest } from '@/middleware/cors';
 
 // OPTIONS /api/registrations/[id]
@@ -48,6 +49,13 @@ const resolvedParams = await params;
 
   if (action === 'approve') { const result = await registrationService.approveRegistration(resolvedParams.id, authResult.user.userId);
 
+    await resolveTraineeOcrAlerts({
+      tenantId: context.tenantId,
+      traineeId: result.trainee.id,
+      reviewerId: authResult.user.userId,
+      action: 'registration_reviewed',
+    });
+
     await activityLogService.logAction(
       authResult.user.userId,
       'approve_registration',
@@ -59,6 +67,15 @@ const resolvedParams = await params;
     const message = 'Registration approved. Trainee account processed successfully.';
 
     return successResponse(result, message); } else { await registrationService.rejectRegistration(resolvedParams.id, authResult.user.userId, rejection_reason);
+
+    const rejectedTraineeId =
+      (existing as any).trainee_id || (existing as any).trainee?.id || resolvedParams.id;
+    await resolveTraineeOcrAlerts({
+      tenantId: context.tenantId,
+      traineeId: rejectedTraineeId,
+      reviewerId: authResult.user.userId,
+      action: 'registration_reviewed',
+    });
 
     await activityLogService.logAction(
       authResult.user.userId,

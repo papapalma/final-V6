@@ -2,6 +2,7 @@ import { supabaseAdmin } from '@/lib/supabase-admin';
 import { sendWhatsApp } from './whatsappService';
 import { sendEmail } from './emailService';
 import logger from '@/utils/logger';
+import { isRateLimitDisabled } from '@/utils/rateLimit';
 
 interface VerificationRecord {
   id: string;
@@ -244,24 +245,25 @@ export class VerificationService {
   }): Promise<{ success: boolean; message: string; code?: string }> {
     try {
       const { email, phone, method, firstName = 'User', registrationContext = false, tenantId: requestedTenantId } = params;
-      console.log('[VERIFICATION_SERVICE] sendVerificationCode called with:', { email, phone, method, firstName, registrationContext, tenantId: requestedTenantId });
+      const normalizedEmail = email.toLowerCase().trim();
+      console.log('[VERIFICATION_SERVICE] sendVerificationCode called with:', { email: normalizedEmail, phone, method, firstName, registrationContext, tenantId: requestedTenantId });
 
       // STEP 1: Check if account type is allowed (trainee only)
       // Skip check if registrationContext=true (during manual registration)
       if (!registrationContext) {
-        const isAllowed = await this.isAccountTypeAllowed(email);
+        const isAllowed = await this.isAccountTypeAllowed(normalizedEmail);
         if (!isAllowed) {
           const error = this.buildPermissionError('not_trainee');
-          logger.warn('Non-trainee account attempted verification', { email });
+          logger.warn('Non-trainee account attempted verification', { email: normalizedEmail });
           throw error;
         }
       }
 
       // STEP 2: Check if trainee is already authenticated (only for non-registration context)
       if (!registrationContext) {
-        const isVerified = await this.isAlreadyAuthenticated(email);
+        const isVerified = await this.isAlreadyAuthenticated(normalizedEmail);
         if (isVerified) {
-          logger.info('Already-verified trainee attempted re-authentication', { email });
+          logger.info('Already-verified trainee attempted re-authentication', { email: normalizedEmail });
           return {
             success: true,
             message: 'Your account is already verified. Please log in',
@@ -277,7 +279,7 @@ export class VerificationService {
       const { data: verificationRecord, error: insertError } = await supabaseAdmin
         .from('email_verifications')
         .insert({
-          email: email.toLowerCase(),
+          email: normalizedEmail,
           phone: phone || null,
           code,
           expires_at: expiresAt,
@@ -312,11 +314,11 @@ export class VerificationService {
           `.trim();
 
           // Resolve tenantId: requested, or active tenant from DB, or environment fallback
-          let tenantId: string = requestedTenantId || process.env.NEXT_PUBLIC_BMDC_TENANT_ID || '194876de-a68c-4d33-8f80-c0978e5d44b3';
+          const tenantId: string = requestedTenantId || process.env.NEXT_PUBLIC_BMDC_TENANT_ID || '194876de-a68c-4d33-8f80-c0978e5d44b3';
 
-          await sendEmail({
+          const emailResult = await sendEmail({
             tenantId,
-            recipientEmail: email,
+            recipientEmail: normalizedEmail,
             subject: 'Verify Your Email - BMDC Registration',
             templateName: 'email_verification',
             templateBody,
@@ -326,9 +328,17 @@ export class VerificationService {
               expiresIn: '10 minutes',
             },
           });
-          results.emailSent = true;
+
+          // sendEmail returns { success: false } instead of throwing on SMTP failure
+          if (emailResult?.success) {
+            results.emailSent = true;
+          } else {
+            const emailError = emailResult?.error || 'Email send failed';
+            logger.warn('Failed to send verification email', { error: emailError, email: normalizedEmail });
+            results.error = results.error ? `${results.error}, ${emailError}` : emailError;
+          }
         } catch (emailError) {
-          logger.warn('Failed to send verification email', { error: emailError, email });
+          logger.warn('Failed to send verification email', { error: emailError, email: normalizedEmail });
           results.error = results.error ? `${results.error}, Email failed` : 'Email send failed';
         }
       }
@@ -374,12 +384,13 @@ export class VerificationService {
   async verifyCode(params: { email: string; code: string }): Promise<{ success: boolean; message: string }> {
     try {
       const { email, code } = params;
+      const normalizedEmail = email.toLowerCase().trim();
 
       // Find the verification record
       const { data: verificationRecord, error: fetchError } = await supabaseAdmin
         .from('email_verifications')
         .select('*')
-        .eq('email', email.toLowerCase())
+        .eq('email', normalizedEmail)
         .order('created_at', { ascending: false })
         .limit(1)
         .single();
@@ -394,7 +405,7 @@ export class VerificationService {
       }
 
       // Check attempts
-      if (verificationRecord.attempt_count >= 5) {
+      if (!isRateLimitDisabled() && verificationRecord.attempt_count >= 5) {
         throw new Error('Too many failed attempts. Please request a new verification code.');
       }
 

@@ -1,5 +1,5 @@
-import { useState, useEffect } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
+import { useState, useEffect, useRef, useCallback } from 'react';
+import { motion } from 'motion/react';
 import { toast } from 'sonner';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
@@ -11,7 +11,8 @@ import { Skeleton } from './ui/skeleton';
 import {
   User, Lock, MapPin, GraduationCap, Building2,
   BookOpen, CheckCircle2, ChevronRight, ChevronLeft,
-  Calendar, Users, Mail, Loader, AlertCircle, FileText
+  Calendar, Users, Mail, Loader, AlertCircle, FileText,
+  Eye, EyeOff
 } from 'lucide-react';
 import { OTPInput } from './auth/OTPInput';
 import { RequirementDropZone } from './RequirementDropZone';
@@ -37,7 +38,7 @@ interface Program {
 interface RegistrationModalProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  onRegistrationComplete?: (username: string) => void;
+  onRegistrationComplete?: (email: string) => void;
   initialTenantId?: string;
   initialProgramId?: string;
 }
@@ -86,6 +87,71 @@ export default function RegistrationModal({
   const [loadingPrograms, setLoadingPrograms] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [submitted, setSubmitted] = useState(false);
+  const [showPassword, setShowPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
+  const registerPasswordRef = useRef<HTMLInputElement>(null);
+  const registerConfirmPasswordRef = useRef<HTMLInputElement>(null);
+  const inFlightVerifyRef = useRef(false);
+  const handoffTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const handoffCountdownRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const [handoffSeconds, setHandoffSeconds] = useState(0);
+  const [prefersReducedMotion, setPrefersReducedMotion] = useState(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? Boolean(window.matchMedia('(prefers-reduced-motion: reduce)')?.matches)
+      : false
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    if (!mq) return;
+    const onChange = () => setPrefersReducedMotion(Boolean(mq.matches));
+    onChange();
+    mq.addEventListener?.('change', onChange);
+    return () => mq.removeEventListener?.('change', onChange);
+  }, []);
+
+  const clearHandoffTimers = useCallback(() => {
+    if (handoffTimerRef.current) {
+      clearTimeout(handoffTimerRef.current);
+      handoffTimerRef.current = null;
+    }
+    if (handoffCountdownRef.current) {
+      clearInterval(handoffCountdownRef.current);
+      handoffCountdownRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => clearHandoffTimers();
+  }, [clearHandoffTimers]);
+
+  const toggleRegisterVisibility = (
+    inputRef: React.RefObject<HTMLInputElement | null>,
+    setter: React.Dispatch<React.SetStateAction<boolean>>
+  ) => {
+    const el = inputRef.current;
+    const selStart = el?.selectionStart ?? null;
+    const selEnd = el?.selectionEnd ?? null;
+    const wasFocused = typeof document !== 'undefined' && document.activeElement === el;
+
+    setter((prev) => !prev);
+
+    if (wasFocused && el) {
+      requestAnimationFrame(() => {
+        const target = inputRef.current;
+        if (!target) return;
+        const pos = selStart ?? target.value.length;
+        const end = selEnd ?? pos;
+        try {
+          target.focus({ preventScroll: true });
+          target.setSelectionRange(pos, end);
+        } catch {
+          // Ignore unsupported selection environments
+        }
+      });
+    }
+  };
   
   // Step 5: Tenant Selection state variables
   const [tenants, setTenants] = useState<Tenant[]>([]);
@@ -166,11 +232,16 @@ export default function RegistrationModal({
   // Reset form when modal closes
   useEffect(() => {
     if (!open) {
+      clearHandoffTimers();
+      inFlightVerifyRef.current = false;
+      setHandoffSeconds(0);
       setStep(1);
       setDirection(1);
       setForm(EMPTY_FORM);
       setErrors({});
       setSubmitted(false);
+      setShowPassword(false);
+      setShowConfirmPassword(false);
       setVerificationCode('');
       setCodeVerified(false);
       setCodeSent(false);
@@ -187,7 +258,7 @@ export default function RegistrationModal({
       setRequirementDefinitions([]);
       setRequirementsError(null);
     }
-  }, [open]);
+  }, [open, clearHandoffTimers]);
 
   // Load tenants when Step 5 is displayed (Task 4.2)
   useEffect(() => {
@@ -204,15 +275,16 @@ export default function RegistrationModal({
     }
   }, [step, form.tenant_id]);
 
-  // Countdown timer for resend button (Task 4.2)
+  // Countdown timer for resend button — create interval once per countdown (not per second)
+  const isCountingDown = resendCountdown > 0;
   useEffect(() => {
-    if (resendCountdown <= 0) {
+    if (!isCountingDown) {
       setCanResend(true);
       return;
     }
 
     const timer = setInterval(() => {
-      setResendCountdown(prev => {
+      setResendCountdown((prev) => {
         if (prev <= 1) {
           setCanResend(true);
           return 0;
@@ -222,7 +294,7 @@ export default function RegistrationModal({
     }, 1000);
 
     return () => clearInterval(timer);
-  }, [resendCountdown]);
+  }, [isCountingDown]);
 
   const loadPrograms = async (tenantId?: string) => {
     try {
@@ -256,24 +328,18 @@ export default function RegistrationModal({
     }
   };
 
-  // Load tenants when Step 5 is displayed
-  useEffect(() => {
-    if (open && step === 5) {
-      loadTenants();
-    }
-  }, [open, step]);
-
-  const handleSendVerificationCode = async () => {
+  const handleSendVerificationCode = useCallback(async () => {
     setVerificationError('');
     setSendingCode(true);
     setOtpError(null);
     try {
       await verificationService.sendVerificationCode({
-        email: form.email,
+        email: form.email.trim(),
         phone: form.phone,
         method: 'email',
         firstName: form.first_name,
-        registrationContext: true
+        registrationContext: true,
+        tenantId: form.tenant_id || undefined,
       });
       setCodeSent(true);
       // Start countdown for resend button
@@ -283,132 +349,100 @@ export default function RegistrationModal({
       setOtpError(null);
       toast.success('Verification code sent via email!');
     } catch (error: any) {
-      const errorMsg = error?.message || 'Failed to send verification code';
+      const errorMsg =
+        error?.response?.data?.error ||
+        error?.response?.data?.message ||
+        error?.message ||
+        'Failed to send verification code';
       setVerificationError(errorMsg);
       setOtpError(errorMsg);
-      toast.error('Failed to send verification code');
+      toast.error(errorMsg);
     } finally {
       setSendingCode(false);
     }
-  };
+  }, [form.email, form.phone, form.first_name, form.tenant_id]);
 
   /**
-   * Task 4.6: Handle manual "Verify Code" button click
-   * - Validates code is 6 digits
-   * - Calls same verification logic as handleOTPComplete
-   * - Button disabled when otpValue.length < 6
+   * Shared guarded OTP verification used by both manual button click and auto-complete.
+   * inFlightVerifyRef prevents duplicate verify requests during rapid input or countdown ticks.
    */
-  const handleVerifyCode = async () => {
-    // Validate code is 6 digits
-    if (!otpValue || otpValue.length !== 6) {
-      setOtpError('Please enter a valid 6-digit code');
-      return;
-    }
-
-    setIsVerifying(true);
-    setOtpError(null);
-    try {
-      await verificationService.verifyCode(form.email, otpValue);
-      setIsVerified(true);
-      setCodeVerified(true);
-      toast.success('Email verified successfully!');
-
-    } catch (error: any) {
-      const errorMsg = error?.message || 'Invalid verification code';
-      
-      // Check if code is expired
-      if (error?.response?.status === 410 || errorMsg.includes('expired')) {
-        setOtpError('Code expired. Please request a new code.');
-      } else {
-        setOtpError(errorMsg);
-      }
-      
-      // Keep the OTP value so user can retry
-      toast.error('Verification failed');
-    } finally {
-      setIsVerifying(false);
-    }
-  };
-
-  /**
-   * Task 4.5: Handle OTP completion (when user enters all 6 digits)
-   * - Validates code length
-   * - Calls verification API
-   * - Sets isVerified on success
-   * - Keeps digits displayed on error for easy retry
-   */
-  const handleOTPComplete = async (code: string) => {
-    // Validate code length
+  const verifyEmailOtp = useCallback(async (code: string) => {
     if (!code || code.length !== 6) {
       setOtpError('Please enter a valid 6-digit code');
       return;
     }
+    if (inFlightVerifyRef.current || isVerified) {
+      return;
+    }
 
+    inFlightVerifyRef.current = true;
     setIsVerifying(true);
     setOtpError(null);
     try {
-      await verificationService.verifyCode(form.email, code);
+      await verificationService.verifyCode(form.email.trim(), code);
       setIsVerified(true);
       setCodeVerified(true);
       toast.success('Email verified successfully!');
-
     } catch (error: any) {
-      const errorMsg = error?.message || 'Invalid verification code';
-      
-      // Check if code is expired
-      if (error?.response?.status === 410 || errorMsg.includes('expired')) {
+      const errorMsg =
+        error?.response?.data?.error ||
+        error?.response?.data?.message ||
+        error?.message ||
+        'Invalid verification code';
+
+      if (error?.response?.status === 410 || errorMsg.toLowerCase().includes('expired')) {
         setOtpError('Code expired. Please request a new code.');
       } else {
         setOtpError(errorMsg);
       }
-      
-      // Keep the OTP value so user can retry
+
       toast.error('Verification failed');
     } finally {
+      inFlightVerifyRef.current = false;
       setIsVerifying(false);
     }
-  };
+  }, [form.email, isVerified]);
 
-  /**
-   * Task 4.7: Handle resend code with 60-second countdown
-   * - Sets canResend = false
-   * - Starts countdown: resendCountdown = 60
-   * - Calls OTP resend API
-   * - On success: clear otpValue, reset focus, show message
-   * - On failure: show error, keep resend available
-   * - Display countdown on button: "Resend in Xs"
-   * - When countdown = 0: set canResend = true, display "Resend Code"
-   */
-  const handleResendCode = async () => {
+  const handleVerifyCode = useCallback(async () => {
+    await verifyEmailOtp(otpValue);
+  }, [verifyEmailOtp, otpValue]);
+
+  const handleOTPComplete = useCallback(async (code: string) => {
+    await verifyEmailOtp(code);
+  }, [verifyEmailOtp]);
+
+  const handleResendCode = useCallback(async () => {
     setCanResend(false);
     setResendCountdown(60);
     setOtpError(null);
     setSendingCode(true);
-    
+
     try {
       await verificationService.sendVerificationCode({
-        email: form.email,
+        email: form.email.trim(),
         phone: form.phone,
         method: 'email',
         firstName: form.first_name,
-        registrationContext: true
+        registrationContext: true,
+        tenantId: form.tenant_id || undefined,
       });
-      
-      // Clear OTP input and reset focus
+
       setOtpValue('');
-      
-      // Focus will be automatically managed by OTPInput autoFocus prop
       toast.success('New code sent to your email!');
     } catch (error: any) {
-      const errorMsg = error?.message || 'Failed to resend code';
+      const errorMsg =
+        error?.response?.data?.error ||
+        error?.response?.data?.message ||
+        error?.message ||
+        'Failed to resend code';
       setOtpError(errorMsg);
-      setCanResend(true); // Keep resend available on error
+      setCanResend(true);
       setResendCountdown(0);
       toast.error(errorMsg);
     } finally {
       setSendingCode(false);
     }
-  };
+  }, [form.email, form.phone, form.first_name, form.tenant_id]);
 
   const set = (field: keyof FormData, value: string) => {
     setForm(prev => {
@@ -554,6 +588,19 @@ export default function RegistrationModal({
     }
   };
 
+  const triggerLoginHandoff = useCallback(
+    (targetEmail: string) => {
+      clearHandoffTimers();
+      setHandoffSeconds(0);
+      if (onRegistrationComplete) {
+        onRegistrationComplete(targetEmail);
+      } else {
+        onOpenChange(false);
+      }
+    },
+    [clearHandoffTimers, onRegistrationComplete, onOpenChange]
+  );
+
   const handleSubmit = async () => {
     if (!validateStep(6)) {
       setStep(6);
@@ -574,13 +621,20 @@ export default function RegistrationModal({
         await uploadRequirementFiles(traineeId, uploadToken);
       }
 
+      const registeredEmail = form.email.trim();
       setSubmitted(true);
-      
-      // Call the parent callback to transition to login modal
+
+      // Show confirmation card for ~2.5s so the user sees the pending-approval notice,
+      // then hand off Email (not username) cleanly to LoginModal.
       if (onRegistrationComplete) {
-        setTimeout(() => {
-          onRegistrationComplete(form.username);
-        }, 500);
+        clearHandoffTimers();
+        setHandoffSeconds(3);
+        handoffCountdownRef.current = setInterval(() => {
+          setHandoffSeconds((prev) => (prev > 1 ? prev - 1 : 0));
+        }, 1000);
+        handoffTimerRef.current = setTimeout(() => {
+          triggerLoginHandoff(registeredEmail);
+        }, 2500);
       }
     } catch (error: any) {
       toast.error(error?.message || 'Registration failed. Please try again.');
@@ -594,30 +648,58 @@ export default function RegistrationModal({
 
   if (submitted) {
     return (
-      <Dialog open={open} onOpenChange={onOpenChange}>
-        <DialogContent className="max-w-md max-h-[85vh] overflow-hidden flex flex-col p-0">
-          <div className="flex flex-col items-center justify-center py-12 px-6 text-center">
+      <Dialog
+        open={open}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) clearHandoffTimers();
+          onOpenChange(nextOpen);
+        }}
+      >
+        <DialogContent
+          onOpenAutoFocus={(e) => e.preventDefault()}
+          className="max-w-md max-h-[85vh] overflow-hidden flex flex-col p-0"
+        >
+          <div className="flex flex-col items-center justify-center py-8 px-6 text-center">
             <motion.div
-              initial={{ scale: 0.6, opacity: 0 }}
-              animate={{ scale: [0.6, 1.15, 1], opacity: 1 }}
-              transition={{ type: "spring", stiffness: 350, damping: 20 }}
-              className="mb-6 flex size-20 items-center justify-center rounded-full bg-emerald-100 text-emerald-600 dark:bg-emerald-950/50 dark:text-emerald-400 shadow-sm"
+              initial={prefersReducedMotion ? { opacity: 0 } : { scale: 0.75, opacity: 0 }}
+              animate={prefersReducedMotion ? { opacity: 1 } : { scale: 1, opacity: 1 }}
+              transition={prefersReducedMotion ? { duration: 0.15 } : { type: 'spring', duration: 0.35, bounce: 0.2 }}
+              className="mb-4 flex size-16 items-center justify-center rounded-full bg-emerald-100 text-emerald-600 dark:bg-emerald-950/50 dark:text-emerald-400 shadow-sm"
             >
-              <CheckCircle2 className="size-10" />
+              <CheckCircle2 className="size-8" />
             </motion.div>
             <h2 className="mb-2 text-2xl font-bold">Registration Submitted!</h2>
-            <p className="mb-6 text-muted-foreground">
+            <p className="mb-6 text-sm text-muted-foreground leading-relaxed">
               Your registration is now pending review by our staff. You will be able to log in once your account is approved.
             </p>
-            <div className="mb-6 w-full space-y-1 rounded-lg bg-muted p-4 text-left text-sm">
+            <div className="mb-6 w-full space-y-1.5 rounded-xl bg-muted p-4 text-left text-sm">
               <p><span className="font-medium">Name:</span> {form.first_name} {form.last_name}</p>
               <p><span className="font-medium">Email:</span> {form.email}</p>
               <p><span className="font-medium">Username:</span> {form.username}</p>
               <p><span className="font-medium">Program:</span> {programs.find(p => p.id === form.program_id)?.name}</p>
             </div>
-            <Button className="w-full" onClick={() => onOpenChange(false)}>
-              Close
-            </Button>
+            <div className="flex w-full flex-col gap-2">
+              {onRegistrationComplete && (
+                <Button
+                  className="w-full py-2.5 px-4 active:scale-[0.97]"
+                  onClick={() => triggerLoginHandoff(form.email.trim())}
+                >
+                  {handoffSeconds > 0
+                    ? `Continue to Sign In (${handoffSeconds}s)`
+                    : 'Continue to Sign In'}
+                </Button>
+              )}
+              <Button
+                variant={onRegistrationComplete ? 'outline' : 'default'}
+                className="w-full py-2.5 px-4 active:scale-[0.97]"
+                onClick={() => {
+                  clearHandoffTimers();
+                  onOpenChange(false);
+                }}
+              >
+                Close
+              </Button>
+            </div>
           </div>
         </DialogContent>
       </Dialog>
@@ -626,17 +708,43 @@ export default function RegistrationModal({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-h-[90vh] max-w-2xl overflow-y-auto">
+      <DialogContent
+        onOpenAutoFocus={(e) => e.preventDefault()}
+        className="max-h-[90dvh] max-w-2xl overflow-y-auto overflow-x-hidden p-4 sm:p-6"
+      >
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
-            {(() => { const Icon = STEPS[step - 1].icon; return <Icon className="size-5 text-primary" />; })()}
+            {(() => { const Icon = STEPS[step - 1].icon; return <Icon className="size-5 text-primary shrink-0" />; })()}
             {STEPS[step - 1].title}
           </DialogTitle>
           <DialogDescription>{STEPS[step - 1].description}</DialogDescription>
         </DialogHeader>
 
-        {/* Step progress */}
-        <div className="mb-4 flex items-center justify-between">
+        {/* Mobile compact progress bar (< 640px) — prevents 8-circle horizontal overflow */}
+        <div className="sm:hidden mb-2 space-y-2">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-medium text-foreground">{STEPS[step - 1].title}</span>
+            <span className="text-muted-foreground tabular-nums">
+              {step}/{STEPS.length}
+            </span>
+          </div>
+          <div
+            className="h-1.5 w-full overflow-hidden rounded-full bg-muted"
+            role="progressbar"
+            aria-valuenow={step}
+            aria-valuemin={1}
+            aria-valuemax={STEPS.length}
+            aria-label={`Registration progress: step ${step} of ${STEPS.length}`}
+          >
+            <div
+              className="h-full rounded-full bg-primary transition-[width] duration-200 ease-out motion-reduce:transition-none"
+              style={{ width: `${(step / STEPS.length) * 100}%` }}
+            />
+          </div>
+        </div>
+
+        {/* Desktop step progress (>= 640px) */}
+        <div className="hidden sm:flex mb-4 items-center justify-between">
           {STEPS.map((s, i) => {
             const Icon = s.icon;
             const active = step === s.id;
@@ -663,43 +771,113 @@ export default function RegistrationModal({
           })}
         </div>
 
-        <div className="relative overflow-hidden min-h-[360px]">
-          <AnimatePresence mode="wait" custom={direction}>
-            <motion.div
-              key={step}
-              custom={direction}
-              initial={{ opacity: 0, x: direction * 24 }}
-              animate={{ opacity: 1, x: 0 }}
-              exit={{ opacity: 0, x: -direction * 24 }}
-              transition={{ type: "spring", stiffness: 350, damping: 28 }}
-              className="space-y-4"
-            >
+        <div className="relative overflow-x-clip min-h-[360px]">
+          <motion.div
+            key={step}
+            initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, x: direction * 14 }}
+            animate={{ opacity: 1, x: 0 }}
+            transition={prefersReducedMotion ? { duration: 0.14 } : { type: 'spring', duration: 0.24, bounce: 0 }}
+            className="space-y-4"
+          >
               {/* STEP 1 – Account Credentials */}
               {step === 1 && (
             <>
               <div className="space-y-2">
-                <Label htmlFor="username">Username *</Label>
-                <Input id="username" value={form.username} onChange={e => set('username', e.target.value)}
-                  placeholder="e.g. juan_dela_cruz" className={fieldClass('username')} />
+                <Label htmlFor="register-username">Username *</Label>
+                <Input
+                  id="register-username"
+                  name="username"
+                  dir="ltr"
+                  autoComplete="username"
+                  autoCorrect="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  value={form.username}
+                  onChange={e => set('username', e.target.value)}
+                  placeholder="e.g. juan_dela_cruz"
+                  className={`text-base md:text-sm ${fieldClass('username')}`}
+                />
                 {errors.username && <p className="text-xs text-destructive">{errors.username}</p>}
               </div>
               <div className="space-y-2">
-                <Label htmlFor="email">Email Address *</Label>
-                <Input id="email" type="email" value={form.email} onChange={e => set('email', e.target.value)}
-                  placeholder="you@email.com" className={fieldClass('email')} />
+                <Label htmlFor="register-email">Email Address *</Label>
+                <Input
+                  id="register-email"
+                  name="email"
+                  type="email"
+                  dir="ltr"
+                  autoComplete="email"
+                  autoCorrect="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  value={form.email}
+                  onChange={e => set('email', e.target.value)}
+                  placeholder="you@email.com"
+                  className={`text-base md:text-sm ${fieldClass('email')}`}
+                />
                 {errors.email && <p className="text-xs text-destructive">{errors.email}</p>}
               </div>
-              <div className="grid grid-cols-2 gap-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div className="space-y-2">
-                  <Label htmlFor="password">Password *</Label>
-                  <Input id="password" type="password" value={form.password} onChange={e => set('password', e.target.value)}
-                    placeholder="••••••••" className={fieldClass('password')} />
+                  <Label htmlFor="register-password">Password *</Label>
+                  <div className="relative">
+                    <Input
+                      ref={registerPasswordRef}
+                      id="register-password"
+                      name="newPassword"
+                      type={showPassword ? 'text' : 'password'}
+                      dir="ltr"
+                      autoComplete="new-password"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      value={form.password}
+                      onChange={e => set('password', e.target.value)}
+                      placeholder="••••••••"
+                      className={`pr-10 text-base md:text-sm ${fieldClass('password')}`}
+                    />
+                    <button
+                      type="button"
+                      onPointerDown={(e) => e.preventDefault()}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => toggleRegisterVisibility(registerPasswordRef, setShowPassword)}
+                      aria-label={showPassword ? 'Hide password' : 'Show password'}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 inline-flex size-8 items-center justify-center rounded-md text-muted-foreground hover:text-foreground transition-transform duration-100 active:scale-90"
+                    >
+                      {showPassword ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
+                    </button>
+                  </div>
                   {errors.password && <p className="text-xs text-destructive">{errors.password}</p>}
                 </div>
                 <div className="space-y-2">
-                  <Label htmlFor="confirm_password">Confirm Password *</Label>
-                  <Input id="confirm_password" type="password" value={form.confirm_password} onChange={e => set('confirm_password', e.target.value)}
-                    placeholder="••••••••" className={fieldClass('confirm_password')} />
+                  <Label htmlFor="register-confirm-password">Confirm Password *</Label>
+                  <div className="relative">
+                    <Input
+                      ref={registerConfirmPasswordRef}
+                      id="register-confirm-password"
+                      name="confirmPassword"
+                      type={showConfirmPassword ? 'text' : 'password'}
+                      dir="ltr"
+                      autoComplete="new-password"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      value={form.confirm_password}
+                      onChange={e => set('confirm_password', e.target.value)}
+                      placeholder="••••••••"
+                      className={`pr-10 text-base md:text-sm ${fieldClass('confirm_password')}`}
+                    />
+                    <button
+                      type="button"
+                      onPointerDown={(e) => e.preventDefault()}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => toggleRegisterVisibility(registerConfirmPasswordRef, setShowConfirmPassword)}
+                      aria-label={showConfirmPassword ? 'Hide confirmation field' : 'Show confirmation field'}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 inline-flex size-8 items-center justify-center rounded-md text-muted-foreground hover:text-foreground transition-transform duration-100 active:scale-90"
+                    >
+                      {showConfirmPassword ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
+                    </button>
+                  </div>
                   {errors.confirm_password && <p className="text-xs text-destructive">{errors.confirm_password}</p>}
                 </div>
               </div>
@@ -1048,46 +1226,55 @@ export default function RegistrationModal({
           {/* STEP 8 – Email Verification */}
           {step === 8 && (
             <>
-              <div className="space-y-1.5">
+              <div className="space-y-4 py-2">
                 {/* Heading and message */}
                 {!codeSent && (
-                  <>
-                    <div className="text-center">
-                      <h3 className="text-sm font-semibold">Verify Your Email</h3>
-                      <p className="text-xs text-muted-foreground">
-                        We'll send a verification code to {form.email}
+                  <div className="space-y-4">
+                    <div className="space-y-1.5 text-center">
+                      <h3 className="text-base font-semibold">Verify Your Email</h3>
+                      <p className="text-sm text-muted-foreground">
+                        We'll send a 6-digit verification code to <span className="font-medium text-foreground">{form.email}</span>
                       </p>
                     </div>
+
+                    {verificationError && (
+                      <div
+                        role="alert"
+                        className="flex items-start gap-2 rounded-xl border border-destructive/30 bg-destructive/10 p-3 text-xs text-destructive"
+                      >
+                        <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+                        <span>{verificationError}</span>
+                      </div>
+                    )}
 
                     <Button
                       onClick={handleSendVerificationCode}
                       disabled={sendingCode}
-                      className="w-full h-8"
-                      size="sm"
+                      className="w-full py-2.5 px-4 active:scale-[0.97]"
                     >
                       {sendingCode ? (
                         <>
-                          <Loader className="mr-1 size-3 animate-spin" />
+                          <Loader className="mr-2 size-4 animate-spin" />
                           Sending...
                         </>
                       ) : (
-                        <>Send Code</>
+                        <>Send Verification Code</>
                       )}
                     </Button>
-                  </>
+                  </div>
                 )}
 
                 {codeSent && !isVerified && (
-                  <>
+                  <div className="space-y-4">
                     {/* Message with masked email */}
-                    <div className="text-center">
-                      <h3 className="text-sm font-semibold">Enter Code</h3>
-                      <p className="text-xs text-muted-foreground">
-                        Sent to {maskEmail(form.email)}
+                    <div className="space-y-1 text-center">
+                      <h3 className="text-base font-semibold">Enter Verification Code</h3>
+                      <p className="text-sm text-muted-foreground">
+                        Sent to <span className="font-medium text-foreground">{maskEmail(form.email)}</span>
                       </p>
                     </div>
 
-                    {/* OTPInput component (Task 4.3) */}
+                    {/* Mobile-hardened single-input OTP component */}
                     <OTPInput
                       value={otpValue}
                       onChange={(newVal) => {
@@ -1096,26 +1283,25 @@ export default function RegistrationModal({
                       }}
                       onComplete={handleOTPComplete}
                       isLoading={isVerifying}
-                      error={otpError}
+                      error={otpError || undefined}
                       autoFocus={true}
                       placeholder="•"
                     />
 
-                    {/* Verify and Resend buttons in a row */}
-                    <div className="flex gap-1.5">
+                    {/* Verify and Resend buttons — stacked full-width on mobile, side-by-side on sm+ */}
+                    <div className="flex flex-col sm:flex-row gap-3 pt-1">
                       <Button
                         onClick={handleVerifyCode}
                         disabled={isVerifying || otpValue.length !== 6}
-                        className="flex-1 h-8"
-                        size="sm"
+                        className="w-full sm:flex-1 min-h-11 py-2.5 px-4 transition-[background-color,transform] duration-150 ease-out active:scale-[0.97] motion-reduce:active:scale-100"
                       >
                         {isVerifying ? (
                           <>
-                            <Loader className="mr-1 size-3 animate-spin" />
+                            <Loader className="mr-2 size-4 animate-spin" />
                             Verifying...
                           </>
                         ) : (
-                          <>Verify</>
+                          <>Verify Code</>
                         )}
                       </Button>
 
@@ -1124,58 +1310,70 @@ export default function RegistrationModal({
                         variant="outline"
                         onClick={handleResendCode}
                         disabled={sendingCode || !canResend || resendCountdown > 0}
-                        className="flex-1 h-8"
-                        size="sm"
+                        className="w-full sm:flex-1 min-h-11 py-2.5 px-4 transition-[background-color,color,transform] duration-150 ease-out active:scale-[0.97] motion-reduce:active:scale-100"
                       >
                         {sendingCode ? (
                           <>
-                            <Loader className="mr-1 size-3 animate-spin" />
+                            <Loader className="mr-2 size-4 animate-spin" />
                             Sending...
                           </>
                         ) : resendCountdown > 0 ? (
-                          <>{resendCountdown}s</>
+                          <>Resend in {resendCountdown}s</>
                         ) : (
-                          <>Resend</>
+                          <>Resend Code</>
                         )}
                       </Button>
                     </div>
-                  </>
+                  </div>
                 )}
 
                 {isVerified && (
-                  <div className="rounded-lg border border-green-200 bg-green-50 p-2 dark:border-green-900 dark:bg-green-950/30">
-                    <div className="flex items-center gap-1 text-green-900 dark:text-green-300">
-                      <CheckCircle2 className="size-3 flex-shrink-0" />
-                      <span className="text-xs font-medium">Email verified!</span>
+                  <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 dark:border-emerald-900 dark:bg-emerald-950/30">
+                    <div className="flex items-center justify-center gap-2 text-emerald-900 dark:text-emerald-300">
+                      <CheckCircle2 className="size-4 shrink-0" />
+                      <span className="text-sm font-medium">Email verified! You can now submit your registration.</span>
                     </div>
                   </div>
                 )}
               </div>
             </>
           )}
-            </motion.div>
-          </AnimatePresence>
+          </motion.div>
         </div>
 
         {/* Navigation */}
-        <div className="flex items-center justify-between border-t px-6 py-4 bg-muted/30">
-          <div>
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border bg-muted/30 px-4 py-4 sm:flex-nowrap sm:px-6">
+          <span className="order-1 w-full text-center text-xs font-medium text-muted-foreground whitespace-nowrap sm:order-2 sm:ml-auto sm:w-auto sm:text-sm sm:font-normal">
+            Step {step} of {STEPS.length}
+          </span>
+          <div className="order-2 shrink-0 sm:order-1">
             {step > 1 && (
-              <Button variant="outline" onClick={back} disabled={submitting}>
+              <Button
+                variant="outline"
+                onClick={back}
+                disabled={submitting}
+                className="min-h-11 sm:min-h-9 py-2.5 px-4 transition-[background-color,transform] duration-150 ease-out active:scale-[0.97] motion-reduce:active:scale-100"
+              >
                 <ChevronLeft className="mr-1 size-4" /> Back
               </Button>
             )}
           </div>
-          <div className="flex items-center gap-3">
-            <span className="text-sm text-muted-foreground">Step {step} of {STEPS.length}</span>
+          <div className="order-3 flex flex-1 justify-end sm:flex-initial">
             {step < STEPS.length ? (
-              <Button onClick={next}>
+              <Button
+                onClick={next}
+                className="w-full sm:w-auto min-h-11 sm:min-h-9 py-2.5 px-4 transition-[background-color,transform] duration-150 ease-out active:scale-[0.97] motion-reduce:active:scale-100"
+              >
                 Next <ChevronRight className="ml-1 size-4" />
               </Button>
             ) : (
-              <Button onClick={handleSubmit} disabled={submitting || !isVerified}>
+              <Button
+                onClick={handleSubmit}
+                disabled={submitting || !isVerified}
+                className="w-full sm:w-auto min-h-11 sm:min-h-9 py-2.5 px-4 whitespace-nowrap transition-[background-color,transform] duration-150 ease-out active:scale-[0.97] motion-reduce:active:scale-100"
+              >
                 {submitting ? 'Submitting...' : (
-                  <>Submit Registration <CheckCircle2 className="ml-2 size-4" /></>
+                  <>Submit Registration <CheckCircle2 className="ml-2 size-4 shrink-0" /></>
                 )}
               </Button>
             )}

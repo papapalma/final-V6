@@ -34,7 +34,7 @@ import { ListSkeleton, TableSkeleton } from '../components/LoadingSkeletons';
 import TraineePreviewModal from '../components/TraineePreviewModal';
 import DeleteUserDialog from '../components/DeleteUserDialog';
 
-interface User extends ApiUser {}
+interface User extends ApiUser { }
 
 type AccountRoleFilter =
   | 'all'
@@ -52,7 +52,7 @@ const STAFF_ROLES = new Set<string>([
 
 export default function AccountManagementPage() {
   const { user: currentUser, hasPermission } = useAuth();
-  
+
   // Only local admins can manage accounts
   if (!hasPermission('canManageAccounts')) {
     return (
@@ -570,14 +570,16 @@ export default function AccountManagementPage() {
             )}
 
             {!loading && filteredUsers.length > 0 && usersTotalPages > 1 && (
-              <div className="flex justify-center overflow-x-auto">
-                <Pagination>
-                  <PaginationContent className="text-xs sm:text-sm">
+              <div className="flex flex-col gap-3 border-t pt-4 sm:flex-row sm:items-center sm:justify-between">
+                <p className="text-center text-xs text-muted-foreground sm:text-left sm:whitespace-nowrap">
+                  Showing {usersStartIndex + 1} to {Math.min(usersStartIndex + rowsPerPage, filteredUsers.length)} of {filteredUsers.length} accounts
+                </p>
+                <Pagination className="w-full sm:w-auto">
+                  <PaginationContent className="sm:justify-end">
                     <PaginationItem>
                       <PaginationPrevious
                         onClick={() => setAccountsPage(prev => Math.max(1, prev - 1))}
                         className={accountsPage === 1 ? 'pointer-events-none opacity-50' : 'cursor-pointer'}
-                        size={undefined}
                       />
                     </PaginationItem>
 
@@ -593,7 +595,6 @@ export default function AccountManagementPage() {
                               onClick={() => setAccountsPage(page)}
                               isActive={accountsPage === page}
                               className="cursor-pointer"
-                              size={undefined}
                             >
                               {page}
                             </PaginationLink>
@@ -616,7 +617,6 @@ export default function AccountManagementPage() {
                       <PaginationNext
                         onClick={() => setAccountsPage(prev => Math.min(usersTotalPages, prev + 1))}
                         className={accountsPage === usersTotalPages ? 'pointer-events-none opacity-50' : 'cursor-pointer'}
-                        size={undefined}
                       />
                     </PaginationItem>
                   </PaginationContent>
@@ -663,7 +663,7 @@ export default function AccountManagementPage() {
                     </TableHeader>
                     <TableBody>
                       {paginatedRegistrations.map(reg => (
-                        <TableRow 
+                        <TableRow
                           key={reg.id}
                           onClick={() => openPreviewModal(reg)}
                           className="cursor-pointer hover:bg-muted/50"
@@ -683,9 +683,9 @@ export default function AccountManagementPage() {
                             {statusBadge(reg.status)}
                           </TableCell>
                           <TableCell>
-                            <Button 
-                              variant="ghost" 
-                              size="sm" 
+                            <Button
+                              variant="ghost"
+                              size="sm"
                               className="h-8 w-8 p-0"
                               onClick={(e) => {
                                 e.stopPropagation();
@@ -707,8 +707,8 @@ export default function AccountManagementPage() {
             {!loadingRegs && (
               <div className="sm:hidden space-y-2">
                 {paginatedRegistrations.map(reg => (
-                  <Card 
-                    key={reg.id} 
+                  <Card
+                    key={reg.id}
                     className="p-0 cursor-pointer hover:bg-muted/50"
                     onClick={() => openPreviewModal(reg)}
                   >
@@ -731,9 +731,9 @@ export default function AccountManagementPage() {
                           </div>
                           <div className="flex flex-col items-end gap-2">
                             {statusBadge(reg.status)}
-                            <Button 
-                              variant="outline" 
-                              size="sm" 
+                            <Button
+                              variant="outline"
+                              size="sm"
                               className="h-8 w-8 p-0"
                               onClick={(e) => {
                                 e.stopPropagation();
@@ -768,14 +768,16 @@ export default function AccountManagementPage() {
             )}
 
             {!loadingRegs && registrations.length > 0 && registrationsTotalPages > 1 && (
-              <div className="flex justify-center overflow-x-auto">
-                <Pagination>
-                  <PaginationContent className="text-xs sm:text-sm">
+              <div className="flex flex-col gap-3 border-t pt-4 sm:flex-row sm:items-center sm:justify-between">
+                <p className="text-center text-xs text-muted-foreground sm:text-left sm:whitespace-nowrap">
+                  Showing {registrationsStartIndex + 1} to {Math.min(registrationsStartIndex + rowsPerPage, registrations.length)} of {registrations.length} registrations
+                </p>
+                <Pagination className="w-full sm:w-auto">
+                  <PaginationContent className="sm:justify-end">
                     <PaginationItem>
                       <PaginationPrevious
                         onClick={() => setRegistrationsPage(prev => Math.max(1, prev - 1))}
                         className={registrationsPage === 1 ? 'pointer-events-none opacity-50' : 'cursor-pointer'}
-                        size={undefined}
                       />
                     </PaginationItem>
 
@@ -791,7 +793,6 @@ export default function AccountManagementPage() {
                               onClick={() => setRegistrationsPage(page)}
                               isActive={registrationsPage === page}
                               className="cursor-pointer"
-                              size={undefined}
                             >
                               {page}
                             </PaginationLink>
@@ -814,7 +815,6 @@ export default function AccountManagementPage() {
                       <PaginationNext
                         onClick={() => setRegistrationsPage(prev => Math.min(registrationsTotalPages, prev + 1))}
                         className={registrationsPage === registrationsTotalPages ? 'pointer-events-none opacity-50' : 'cursor-pointer'}
-                        size={undefined}
                       />
                     </PaginationItem>
                   </PaginationContent>

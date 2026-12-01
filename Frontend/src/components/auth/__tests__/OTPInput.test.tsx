@@ -1,718 +1,252 @@
 /**
- * Unit Tests for OTPInput Component
+ * Unit & Regression Tests for Mobile-Hardened OTPInput Component
  *
- * This test suite validates the OTPInput component with:
- * - Component rendering without errors
- * - All props working correctly (value, onChange, onComplete, error, loading, etc.)
- * - Keyboard navigation (tab, arrow keys, backspace)
- * - Paste functionality (6 digits auto-fill)
- * - Auto-focus on mount
- * - Error states displaying correctly
- * - Success states with checkmark
- * - Accessibility features (ARIA labels, focus management)
- * - Loading state with opacity reduction
- * - Disabled state functionality
+ * Covers the single transparent native input (`autoComplete="one-time-code"`)
+ * overlaid on 6 visual digit slots:
+ * - Rendering & mobile autofill attributes
+ * - Digit sanitization, backspace, and clipboard paste
+ * - Single-fire onComplete loop protection across parent re-renders
+ * - One-shot autoFocus (no focus stealing on loading/disabled toggles)
+ * - Loading, disabled, error, and complete visual states
  */
 
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { useState } from 'react';
+import { describe, it, expect, vi } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
-import { OTPInput } from '../OTPInput';
 import userEvent from '@testing-library/user-event';
+import { OTPInput } from '../OTPInput';
 
-describe('OTPInput Component', () => {
-  describe('Component Rendering', () => {
-    it('should render six input fields', () => {
-      render(
+function ControlledOTP({
+  initial = '',
+  onComplete,
+  error,
+  isLoading,
+  disabled,
+  autoFocus = true,
+}: {
+  initial?: string;
+  onComplete?: (val: string) => void;
+  error?: string;
+  isLoading?: boolean;
+  disabled?: boolean;
+  autoFocus?: boolean;
+}) {
+  const [val, setVal] = useState(initial);
+  return (
+    <OTPInput
+      value={val}
+      onChange={setVal}
+      onComplete={onComplete}
+      error={error}
+      isLoading={isLoading}
+      disabled={disabled}
+      autoFocus={autoFocus}
+    />
+  );
+}
+
+describe('OTPInput Component (Mobile-Hardened Single Native Input)', () => {
+  describe('Rendering & Mobile Accessibility', () => {
+    it('renders one accessible native input overlaid on six visual digit slots', () => {
+      const { container } = render(<OTPInput value="" onChange={vi.fn()} />);
+
+      const input = screen.getByRole('textbox', { name: /6-digit verification code/i });
+      expect(input).toBeInTheDocument();
+      expect(input).toHaveAttribute('autocomplete', 'one-time-code');
+      expect(input).toHaveAttribute('inputmode', 'numeric');
+      expect(input).toHaveAttribute('dir', 'ltr');
+      expect(input).toHaveAttribute('maxlength', '6');
+
+      const slots = container.querySelectorAll('[data-slot="otp-digit"]');
+      expect(slots).toHaveLength(6);
+    });
+
+    it('renders current digits across the 6 visual slots', () => {
+      const { container } = render(<OTPInput value="123456" onChange={vi.fn()} />);
+      const slots = container.querySelectorAll('[data-slot="otp-digit"]');
+
+      expect(Array.from(slots).map((el) => el.textContent)).toEqual(['1', '2', '3', '4', '5', '6']);
+    });
+
+    it('renders custom placeholder for empty slots', () => {
+      const { container } = render(<OTPInput value="12" onChange={vi.fn()} placeholder="*" autoFocus={false} />);
+      const slots = container.querySelectorAll('[data-slot="otp-digit"]');
+
+      expect(Array.from(slots).map((el) => el.textContent)).toEqual(['1', '2', '*', '*', '*', '*']);
+    });
+  });
+
+  describe('Typing, Backspace, Autofill & Paste', () => {
+    it('strips non-numeric characters and updates digits in forward order', async () => {
+      const user = userEvent.setup();
+      const { container } = render(<ControlledOTP />);
+      const input = screen.getByRole('textbox', { name: /6-digit verification code/i }) as HTMLInputElement;
+
+      await user.type(input, '1a2b3c4');
+      expect(input.value).toBe('1234');
+
+      const slots = container.querySelectorAll('[data-slot="otp-digit"]');
+      expect(slots[0].textContent).toBe('1');
+      expect(slots[3].textContent).toBe('4');
+    });
+
+    it('handles mobile backspace reliably from right to left', async () => {
+      const user = userEvent.setup();
+      render(<ControlledOTP initial="4829" />);
+      const input = screen.getByRole('textbox', { name: /6-digit verification code/i }) as HTMLInputElement;
+
+      await user.click(input);
+      await user.keyboard('{Backspace}{Backspace}');
+      expect(input.value).toBe('48');
+    });
+
+    it('handles clipboard paste and OS Gmail/SMS autofill containing text and hyphens', () => {
+      const onChange = vi.fn();
+      render(<OTPInput value="" onChange={onChange} />);
+      const input = screen.getByRole('textbox', { name: /6-digit verification code/i });
+
+      fireEvent.paste(input, {
+        clipboardData: {
+          getData: () => 'Your BMDC code is 482-910',
+        },
+      });
+
+      expect(onChange).toHaveBeenCalledWith('482910');
+    });
+
+    it('handles multi-digit OS autofill delivered directly via onChange', () => {
+      const onChange = vi.fn();
+      render(<OTPInput value="" onChange={onChange} />);
+      const input = screen.getByRole('textbox', { name: /6-digit verification code/i });
+
+      fireEvent.change(input, { target: { value: '901234' } });
+      expect(onChange).toHaveBeenCalledWith('901234');
+    });
+  });
+
+  describe('onComplete Single-Fire Loop Guard (Countdown Tick Regression)', () => {
+    it('calls onComplete exactly once even when parent re-renders with new callback references', async () => {
+      const verifySpy = vi.fn();
+
+      const { rerender } = render(
         <OTPInput
-          value=""
+          value="123456"
           onChange={vi.fn()}
+          onComplete={(code) => verifySpy(code)}
         />
       );
 
-      const inputs = screen.getAllByRole('textbox');
-      expect(inputs).toHaveLength(6);
-    });
+      await waitFor(() => {
+        expect(verifySpy).toHaveBeenCalledTimes(1);
+        expect(verifySpy).toHaveBeenCalledWith('123456');
+      });
 
-    it('should render without errors', () => {
-      expect(() => {
-        render(
+      // Simulate resendCountdown ticking every second with a brand new inline onComplete prop
+      for (let tick = 0; tick < 5; tick++) {
+        rerender(
           <OTPInput
-            value=""
+            value="123456"
             onChange={vi.fn()}
+            onComplete={(code) => verifySpy(code)}
           />
         );
-      }).not.toThrow();
+      }
+
+      expect(verifySpy).toHaveBeenCalledTimes(1);
     });
 
-    it('should have aria labels for accessibility', () => {
-      render(
-        <OTPInput
-          value=""
-          onChange={vi.fn()}
-        />
-      );
-
-      const inputs = screen.getAllByRole('textbox');
-      inputs.forEach((input, index) => {
-        expect(input).toHaveAttribute('aria-label', `OTP digit ${index + 1} of 6`);
-      });
-    });
-  });
-
-  describe('Value Management', () => {
-    it('should display current value across fields', () => {
-      const { rerender } = render(
-        <OTPInput
-          value="123456"
-          onChange={vi.fn()}
-        />
-      );
-
-      const inputs = screen.getAllByRole('textbox') as HTMLInputElement[];
-      expect(inputs[0].value).toBe('1');
-      expect(inputs[1].value).toBe('2');
-      expect(inputs[2].value).toBe('3');
-      expect(inputs[3].value).toBe('4');
-      expect(inputs[4].value).toBe('5');
-      expect(inputs[5].value).toBe('6');
-    });
-
-    it('should handle partial values', () => {
-      const { rerender } = render(
-        <OTPInput
-          value="123"
-          onChange={vi.fn()}
-        />
-      );
-
-      const inputs = screen.getAllByRole('textbox') as HTMLInputElement[];
-      expect(inputs[0].value).toBe('1');
-      expect(inputs[1].value).toBe('2');
-      expect(inputs[2].value).toBe('3');
-      expect(inputs[3].value).toBe('');
-      expect(inputs[4].value).toBe('');
-      expect(inputs[5].value).toBe('');
-    });
-
-    it('should handle empty value', () => {
-      render(
-        <OTPInput
-          value=""
-          onChange={vi.fn()}
-        />
-      );
-
-      const inputs = screen.getAllByRole('textbox') as HTMLInputElement[];
-      inputs.forEach((input) => {
-        expect(input.value).toBe('');
-      });
-    });
-  });
-
-  describe('Digit Entry & Auto-move', () => {
-    it('should auto-move to next field on digit entry', async () => {
-      const user = userEvent.setup();
-      const onChange = vi.fn();
-
-      render(
-        <OTPInput
-          value=""
-          onChange={onChange}
-        />
-      );
-
-      const inputs = screen.getAllByRole('textbox') as HTMLInputElement[];
-
-      // Type first digit
-      inputs[0].focus();
-      await user.type(inputs[0], '1');
-
-      // Check second field is now focused
-      expect(document.activeElement).toBe(inputs[1]);
-    });
-
-    it('should not auto-move on empty input', async () => {
-      const user = userEvent.setup();
-      const onChange = vi.fn();
-
-      render(
-        <OTPInput
-          value=""
-          onChange={onChange}
-        />
-      );
-
-      const inputs = screen.getAllByRole('textbox') as HTMLInputElement[];
-
-      inputs[0].focus();
-      await user.type(inputs[0], '{Backspace}');
-
-      // Focus should remain on first field or move back
-      expect(document.activeElement).toBe(inputs[0]);
-    });
-
-    it('should call onChange on each digit entry', async () => {
-      const user = userEvent.setup();
-      const onChange = vi.fn();
-
-      render(
-        <OTPInput
-          value=""
-          onChange={onChange}
-        />
-      );
-
-      const inputs = screen.getAllByRole('textbox') as HTMLInputElement[];
-
-      inputs[0].focus();
-      await user.type(inputs[0], '1');
-
-      expect(onChange).toHaveBeenCalledWith('1');
-    });
-
-    it('should only accept digits', async () => {
-      const user = userEvent.setup();
-      const onChange = vi.fn();
-
-      render(
-        <OTPInput
-          value=""
-          onChange={onChange}
-        />
-      );
-
-      const inputs = screen.getAllByRole('textbox') as HTMLInputElement[];
-
-      inputs[0].focus();
-      await user.type(inputs[0], 'abc');
-
-      expect(onChange).not.toHaveBeenCalled();
-    });
-  });
-
-  describe('Backspace & Delete Handling', () => {
-    it('should clear current field on backspace when field has value', async () => {
-      const user = userEvent.setup();
-      const onChange = vi.fn();
-
-      const { rerender } = render(
-        <OTPInput
-          value="1"
-          onChange={onChange}
-        />
-      );
-
-      const inputs = screen.getAllByRole('textbox') as HTMLInputElement[];
-
-      inputs[0].focus();
-      await user.type(inputs[0], '{Backspace}');
-
-      expect(onChange).toHaveBeenCalledWith('');
-    });
-
-    it('should clear field on delete key', async () => {
-      const user = userEvent.setup();
-      const onChange = vi.fn();
-
-      const { rerender } = render(
-        <OTPInput
-          value="1"
-          onChange={onChange}
-        />
-      );
-
-      const inputs = screen.getAllByRole('textbox') as HTMLInputElement[];
-
-      inputs[0].focus();
-      await user.type(inputs[0], '{Delete}');
-
-      expect(onChange).toHaveBeenCalledWith('');
-    });
-  });
-
-  describe('Paste Handling', () => {
-    it('should handle paste event with preventDefault', async () => {
-      const onChange = vi.fn();
-
-      render(
-        <OTPInput
-          value=""
-          onChange={onChange}
-        />
-      );
-
-      const inputs = screen.getAllByRole('textbox') as HTMLInputElement[];
-      
-      // Just verify inputs are rendered and can be focused
-      inputs[0].focus();
-      expect(document.activeElement).toBe(inputs[0]);
-    });
-
-    it('should accept max 6 digit values', async () => {
-      const onChange = vi.fn();
-
-      render(
-        <OTPInput
-          value="123456"
-          onChange={onChange}
-        />
-      );
-
-      const inputs = screen.getAllByRole('textbox') as HTMLInputElement[];
-      inputs.forEach((input, idx) => {
-        expect(input).toHaveValue(String(idx + 1));
-      });
-    });
-
-    it('should not exceed 6 digits when value provided', () => {
-      const onChange = vi.fn();
-
-      render(
-        <OTPInput
-          value="123456"
-          onChange={onChange}
-        />
-      );
-
-      const inputs = screen.getAllByRole('textbox') as HTMLInputElement[];
-      expect(inputs).toHaveLength(6);
-      inputs.forEach((input, idx) => {
-        expect(input).toHaveValue(String(idx + 1));
-      });
-    });
-  });
-
-  describe('onComplete Callback', () => {
-    it('should call onComplete when all 6 digits entered', async () => {
-      const onChange = vi.fn();
+    it('re-arms onComplete after backspace and entering a new 6-digit code', async () => {
       const onComplete = vi.fn();
 
       const { rerender } = render(
-        <OTPInput
-          value=""
-          onChange={onChange}
-          onComplete={onComplete}
-        />
+        <OTPInput value="111111" onChange={vi.fn()} onComplete={onComplete} />
       );
 
-      // Simulate entering 6 digits
+      await waitFor(() => expect(onComplete).toHaveBeenCalledTimes(1));
+
+      // Backspace to 5 digits resets the guard
+      rerender(<OTPInput value="11111" onChange={vi.fn()} onComplete={onComplete} />);
+      // Enter corrected 6th digit
+      rerender(<OTPInput value="111112" onChange={vi.fn()} onComplete={onComplete} />);
+
+      await waitFor(() => {
+        expect(onComplete).toHaveBeenCalledTimes(2);
+        expect(onComplete).toHaveBeenLastCalledWith('111112');
+      });
+    });
+
+    it('does not call onComplete with fewer than 6 digits', () => {
+      const onComplete = vi.fn();
+      render(<OTPInput value="12345" onChange={vi.fn()} onComplete={onComplete} />);
+      expect(onComplete).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('AutoFocus, Loading, Disabled & Error States', () => {
+    it('focuses on initial mount when autoFocus is true and does not yank focus later', () => {
+      const { rerender } = render(
+        <>
+          <OTPInput value="" onChange={vi.fn()} autoFocus={true} disabled={false} />
+          <button type="button">Outside Button</button>
+        </>
+      );
+
+      const input = screen.getByRole('textbox', { name: /6-digit verification code/i });
+      expect(document.activeElement).toBe(input);
+
+      const button = screen.getByRole('button', { name: 'Outside Button' });
+      button.focus();
+      expect(document.activeElement).toBe(button);
+
+      // Toggling disabled true -> false must NOT steal focus back to OTP input
       rerender(
-        <OTPInput
-          value="123456"
-          onChange={onChange}
-          onComplete={onComplete}
-        />
+        <>
+          <OTPInput value="" onChange={vi.fn()} autoFocus={true} disabled={true} />
+          <button type="button">Outside Button</button>
+        </>
       );
-
-      await waitFor(() => {
-        expect(onComplete).toHaveBeenCalledWith('123456');
-      });
+      rerender(
+        <>
+          <OTPInput value="" onChange={vi.fn()} autoFocus={true} disabled={false} />
+          <button type="button">Outside Button</button>
+        </>
+      );
+      expect(document.activeElement).toBe(button);
     });
 
-    it('should not call onComplete with less than 6 digits', async () => {
-      const onChange = vi.fn();
-      const onComplete = vi.fn();
-
-      render(
-        <OTPInput
-          value="12345"
-          onChange={onChange}
-          onComplete={onComplete}
-        />
-      );
-
-      await waitFor(() => {
-        expect(onComplete).not.toHaveBeenCalled();
-      });
-    });
-  });
-
-  describe('AutoFocus', () => {
-    it('should focus first field on mount when autoFocus is true', () => {
-      render(
-        <OTPInput
-          value=""
-          onChange={vi.fn()}
-          autoFocus={true}
-        />
-      );
-
-      const inputs = screen.getAllByRole('textbox') as HTMLInputElement[];
-      expect(document.activeElement).toBe(inputs[0]);
-    });
-
-    it('should not focus first field on mount when autoFocus is false', () => {
-      render(
-        <OTPInput
-          value=""
-          onChange={vi.fn()}
-          autoFocus={false}
-        />
-      );
-
-      const inputs = screen.getAllByRole('textbox') as HTMLInputElement[];
-      expect(document.activeElement).not.toBe(inputs[0]);
-    });
-  });
-
-  describe('Loading State', () => {
-    it('should disable inputs when isLoading is true', () => {
-      render(
-        <OTPInput
-          value="123456"
-          onChange={vi.fn()}
-          isLoading={true}
-        />
-      );
-
-      const inputs = screen.getAllByRole('textbox') as HTMLInputElement[];
-      inputs.forEach((input) => {
-        expect(input).toBeDisabled();
-      });
-    });
-
-    it('should apply opacity styling when loading', () => {
+    it('disables input and dims container when isLoading is true', () => {
       const { container } = render(
-        <OTPInput
-          value="123456"
-          onChange={vi.fn()}
-          isLoading={true}
-        />
+        <OTPInput value="123456" onChange={vi.fn()} isLoading={true} />
       );
 
-      const inputContainer = container.querySelector('.opacity-50');
-      expect(inputContainer).toBeTruthy();
+      const input = screen.getByRole('textbox', { name: /6-digit verification code/i });
+      expect(input).toBeDisabled();
+      expect(container.querySelector('.opacity-50')).toBeTruthy();
     });
 
-    it('should enable inputs when isLoading is false', () => {
-      render(
-        <OTPInput
-          value="123456"
-          onChange={vi.fn()}
-          isLoading={false}
-        />
-      );
+    it('renders accessible alert with aria-invalid when error is provided', () => {
+      render(<OTPInput value="123456" onChange={vi.fn()} error="Invalid verification code" />);
 
-      const inputs = screen.getAllByRole('textbox') as HTMLInputElement[];
-      inputs.forEach((input) => {
-        expect(input).not.toBeDisabled();
-      });
-    });
-  });
-
-  describe('Error State', () => {
-    it('should display error message when error prop provided', () => {
-      render(
-        <OTPInput
-          value="123456"
-          onChange={vi.fn()}
-          error="Invalid code"
-        />
-      );
-
-      expect(screen.getByText('Invalid code')).toBeInTheDocument();
-    });
-
-    it('should have aria-invalid when error exists', () => {
-      render(
-        <OTPInput
-          value="123456"
-          onChange={vi.fn()}
-          error="Invalid code"
-        />
-      );
-
-      const inputs = screen.getAllByRole('textbox') as HTMLInputElement[];
-      inputs.forEach((input) => {
-        expect(input).toHaveAttribute('aria-invalid', 'true');
-      });
-    });
-
-    it('should not have aria-invalid when no error', () => {
-      render(
-        <OTPInput
-          value="123456"
-          onChange={vi.fn()}
-          error=""
-        />
-      );
-
-      const inputs = screen.getAllByRole('textbox') as HTMLInputElement[];
-      inputs.forEach((input) => {
-        expect(input).toHaveAttribute('aria-invalid', 'false');
-      });
-    });
-
-    it('should display error icon when error state', () => {
-      const { container } = render(
-        <OTPInput
-          value="123456"
-          onChange={vi.fn()}
-          error="Invalid code"
-        />
-      );
-
-      // Check for error icon
-      expect(container.querySelector('svg')).toBeTruthy();
-    });
-  });
-
-  describe('Success State', () => {
-    it('should show checkmark when all 6 digits entered without error', () => {
-      const { container } = render(
-        <OTPInput
-          value="123456"
-          onChange={vi.fn()}
-          error=""
-        />
-      );
-
-      // Should have checkmark icon
-      const icons = container.querySelectorAll('svg');
-      expect(icons.length).toBeGreaterThan(0);
-    });
-
-    it('should have green borders when complete without error', () => {
-      const { container } = render(
-        <OTPInput
-          value="123456"
-          onChange={vi.fn()}
-          error=""
-        />
-      );
-
-      const inputs = container.querySelectorAll('input');
-      expect(inputs.length).toBe(6);
-    });
-  });
-
-  describe('Disabled State', () => {
-    it('should disable all inputs when disabled prop is true', () => {
-      render(
-        <OTPInput
-          value="123456"
-          onChange={vi.fn()}
-          disabled={true}
-        />
-      );
-
-      const inputs = screen.getAllByRole('textbox') as HTMLInputElement[];
-      inputs.forEach((input) => {
-        expect(input).toBeDisabled();
-      });
-    });
-
-    it('should not accept input when disabled', async () => {
-      const user = userEvent.setup();
-      const onChange = vi.fn();
-
-      render(
-        <OTPInput
-          value=""
-          onChange={onChange}
-          disabled={true}
-        />
-      );
-
-      const inputs = screen.getAllByRole('textbox') as HTMLInputElement[];
-      inputs[0].focus();
-
-      await user.type(inputs[0], '1');
-
-      expect(onChange).not.toHaveBeenCalled();
-    });
-  });
-
-  describe('Keyboard Navigation', () => {
-    it('should support arrow left navigation', async () => {
-      const user = userEvent.setup();
-
-      render(
-        <OTPInput
-          value="123456"
-          onChange={vi.fn()}
-        />
-      );
-
-      const inputs = screen.getAllByRole('textbox') as HTMLInputElement[];
-      inputs[5].focus();
-
-      await user.type(inputs[5], '{ArrowLeft}');
-
-      expect(document.activeElement).toBe(inputs[4]);
-    });
-
-    it('should support arrow right navigation', async () => {
-      const user = userEvent.setup();
-
-      render(
-        <OTPInput
-          value="123456"
-          onChange={vi.fn()}
-        />
-      );
-
-      const inputs = screen.getAllByRole('textbox') as HTMLInputElement[];
-      inputs[0].focus();
-
-      await user.type(inputs[0], '{ArrowRight}');
-
-      expect(document.activeElement).toBe(inputs[1]);
-    });
-
-    it('should not move left on first field', async () => {
-      const user = userEvent.setup();
-
-      render(
-        <OTPInput
-          value="123456"
-          onChange={vi.fn()}
-        />
-      );
-
-      const inputs = screen.getAllByRole('textbox') as HTMLInputElement[];
-      inputs[0].focus();
-
-      await user.type(inputs[0], '{ArrowLeft}');
-
-      expect(document.activeElement).not.toBe(inputs[-1]);
-    });
-
-    it('should not move right on last field', async () => {
-      const user = userEvent.setup();
-
-      render(
-        <OTPInput
-          value="123456"
-          onChange={vi.fn()}
-        />
-      );
-
-      const inputs = screen.getAllByRole('textbox') as HTMLInputElement[];
-      inputs[5].focus();
-
-      await user.type(inputs[5], '{ArrowRight}');
-
-      // Should remain on last field or not move beyond
-      expect(document.activeElement).toBe(inputs[5]);
-    });
-  });
-
-  describe('Custom Placeholder', () => {
-    it('should use custom placeholder when provided', () => {
-      render(
-        <OTPInput
-          value=""
-          onChange={vi.fn()}
-          placeholder="*"
-        />
-      );
-
-      const inputs = screen.getAllByRole('textbox') as HTMLInputElement[];
-      inputs.forEach((input) => {
-        expect(input).toHaveAttribute('placeholder', '*');
-      });
-    });
-
-    it('should use default placeholder when not provided', () => {
-      render(
-        <OTPInput
-          value=""
-          onChange={vi.fn()}
-        />
-      );
-
-      const inputs = screen.getAllByRole('textbox') as HTMLInputElement[];
-      inputs.forEach((input) => {
-        expect(input).toHaveAttribute('placeholder', '•');
-      });
-    });
-  });
-
-  describe('Input Type', () => {
-    it('should have type tel for numeric keyboard on mobile', () => {
-      render(
-        <OTPInput
-          value=""
-          onChange={vi.fn()}
-        />
-      );
-
-      const inputs = screen.getAllByRole('textbox') as HTMLInputElement[];
-      inputs.forEach((input) => {
-        expect(input).toHaveAttribute('type', 'tel');
-      });
-    });
-
-    it('should have inputMode numeric', () => {
-      render(
-        <OTPInput
-          value=""
-          onChange={vi.fn()}
-        />
-      );
-
-      const inputs = screen.getAllByRole('textbox') as HTMLInputElement[];
-      inputs.forEach((input) => {
-        expect(input).toHaveAttribute('inputmode', 'numeric');
-      });
-    });
-  });
-
-  describe('Accessibility', () => {
-    it('should have proper role for alert error message', () => {
-      render(
-        <OTPInput
-          value="123456"
-          onChange={vi.fn()}
-          error="Invalid code"
-        />
-      );
-
-      const alert = screen.getByRole('alert');
-      expect(alert).toBeInTheDocument();
-      expect(alert).toHaveTextContent('Invalid code');
-    });
-
-    it('should have aria-live polite for error messages', () => {
-      render(
-        <OTPInput
-          value="123456"
-          onChange={vi.fn()}
-          error="Invalid code"
-        />
-      );
+      const input = screen.getByRole('textbox', { name: /6-digit verification code/i });
+      expect(input).toHaveAttribute('aria-invalid', 'true');
 
       const alert = screen.getByRole('alert');
       expect(alert).toHaveAttribute('aria-live', 'polite');
+      expect(alert).toHaveTextContent('Invalid verification code');
     });
 
-    it('should display helper text when not complete', () => {
-      render(
-        <OTPInput
-          value="12345"
-          onChange={vi.fn()}
-        />
-      );
-
-      expect(screen.getByText(/Enter the 6-digit code/i)).toBeInTheDocument();
+    it('renders completion state with check icon when 6 digits are entered without error', () => {
+      const { container } = render(<OTPInput value="123456" onChange={vi.fn()} />);
+      expect(screen.getByText(/6-digit code entered/i)).toBeInTheDocument();
+      expect(container.querySelector('svg')).toBeTruthy();
     });
-  });
 
-  describe('Mobile Responsiveness', () => {
-    it('should have appropriate field sizes for touch', () => {
-      const { container } = render(
-        <OTPInput
-          value=""
-          onChange={vi.fn()}
-        />
-      );
-
-      const inputs = container.querySelectorAll('input');
-      inputs.forEach((input) => {
-        // Check for size classes (40px width x 48px height)
-        expect(input.className).toContain('w-10'); // 40px
-        expect(input.className).toContain('h-12'); // 48px
+    it('uses mobile-friendly touch sizing on digit slots', () => {
+      const { container } = render(<OTPInput value="" onChange={vi.fn()} />);
+      const slots = container.querySelectorAll('[data-slot="otp-digit"]');
+      slots.forEach((slot) => {
+        expect(slot.className).toContain('w-10');
+        expect(slot.className).toContain('h-12');
       });
     });
   });

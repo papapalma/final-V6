@@ -26,6 +26,7 @@ class VerificationService {
     method: 'email' | 'whatsapp' | 'both';
     firstName?: string;
     registrationContext?: boolean;
+    tenantId?: string;
   }): Promise<SendCodeResponse> {
     const response = await apiClient.post<SendCodeResponse>(
       '/verification/send-code',

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import api from '../services/api';
+import type { RequirementOcrAnalysis } from '../types/advisory';
 
 export interface SubmittedTraineeRequirementFile {
   id: string;
@@ -11,6 +12,7 @@ export interface SubmittedTraineeRequirementFile {
   file_name: string;
   file_size_bytes: number;
   uploaded_at: string;
+  ocr_analysis?: RequirementOcrAnalysis | null;
 }
 
 interface SubmittedTraineesResponse {

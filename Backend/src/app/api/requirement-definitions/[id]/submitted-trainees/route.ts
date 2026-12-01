@@ -42,15 +42,29 @@ export const GET = withErrorHandler(async (
   if (requirementError) throw requirementError;
   if (!requirement) return notFoundResponse('Requirement definition not found');
 
-  const files = await fetchAllRows<any>(() =>
-    supabaseAdmin
-      .from('training_requirement_files')
-      .select('id,trainee_id,file_path,file_name,file_size_bytes,uploaded_at,requirement_type')
-      .eq('tenant_id', tenantId)
-      .eq('requirement_type', requirement.requirement_type)
-      .is('deleted_at', null)
-      .order('uploaded_at', { ascending: false })
-  );
+  let files: any[] = [];
+  try {
+    files = await fetchAllRows<any>(() =>
+      supabaseAdmin
+        .from('training_requirement_files')
+        .select('id,trainee_id,file_path,file_name,file_size_bytes,uploaded_at,requirement_type,ocr_analysis')
+        .eq('tenant_id', tenantId)
+        .eq('requirement_type', requirement.requirement_type)
+        .is('deleted_at', null)
+        .order('uploaded_at', { ascending: false })
+    );
+  } catch (err: any) {
+    if (!/ocr_analysis/i.test(err?.message || '')) throw err;
+    files = await fetchAllRows<any>(() =>
+      supabaseAdmin
+        .from('training_requirement_files')
+        .select('id,trainee_id,file_path,file_name,file_size_bytes,uploaded_at,requirement_type')
+        .eq('tenant_id', tenantId)
+        .eq('requirement_type', requirement.requirement_type)
+        .is('deleted_at', null)
+        .order('uploaded_at', { ascending: false })
+    );
+  }
 
   const traineeIds = [...new Set(files.map((file) => file.trainee_id).filter(Boolean))];
   const traineeBatches = await Promise.all(
@@ -84,6 +98,7 @@ export const GET = withErrorHandler(async (
         file_name: file.file_name,
         file_size_bytes: file.file_size_bytes,
         uploaded_at: file.uploaded_at,
+        ocr_analysis: file.ocr_analysis ?? null,
       };
     })
     .filter((record) => {

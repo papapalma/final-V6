@@ -37,6 +37,8 @@ export interface OTPVerificationStepProps {
   // Callbacks
   /** Send verification code. Optional method: 'email' | 'whatsapp' | 'both' */
   onSendCode: (method?: 'email' | 'whatsapp' | 'both') => Promise<void>;
+  /** Update entered verification code */
+  onCodeChange?: (code: string) => void;
   /** Verify the entered code */
   onVerifyCode: (code: string) => Promise<void>;
   /** Resend code */
@@ -82,6 +84,7 @@ export const OTPVerificationStep = React.forwardRef<HTMLDivElement, OTPVerificat
       canResend,
       resendCountdown,
       onSendCode,
+      onCodeChange,
       onVerifyCode,
       onResendCode,
       onNext,
@@ -95,6 +98,22 @@ export const OTPVerificationStep = React.forwardRef<HTMLDivElement, OTPVerificat
     const [showMethodSelectionUI, setShowMethodSelectionUI] = useState(!codeSent);
     const [isSending, setIsSending] = useState(false);
     const [isVerifying, setIsVerifying] = useState(false);
+    const [internalCode, setInternalCode] = useState(verificationCode);
+
+    // Sync local code when parent updates verificationCode prop
+    useEffect(() => {
+      setInternalCode(verificationCode);
+    }, [verificationCode]);
+
+    const activeCode = onCodeChange ? verificationCode : internalCode;
+
+    const handleCodeChange = useCallback(
+      (nextCode: string) => {
+        setInternalCode(nextCode);
+        onCodeChange?.(nextCode);
+      },
+      [onCodeChange]
+    );
 
     // Update local state when external state changes
     useEffect(() => {
@@ -120,18 +139,19 @@ export const OTPVerificationStep = React.forwardRef<HTMLDivElement, OTPVerificat
     }, [selectedMethod, isSending, onSendCode, allowMethodChange]);
 
     // Handle verify code
-    const handleVerifyCode = useCallback(async () => {
-      if (!verificationCode || verificationCode.length !== 6 || isVerifying) return;
+    const handleVerifyCode = useCallback(async (codeOverride?: string) => {
+      const codeToVerify = typeof codeOverride === 'string' ? codeOverride : activeCode;
+      if (!codeToVerify || codeToVerify.length !== 6 || isVerifying) return;
 
       setIsVerifying(true);
       try {
-        await onVerifyCode(verificationCode);
+        await onVerifyCode(codeToVerify);
       } catch (err) {
         console.error('Failed to verify code:', err);
       } finally {
         setIsVerifying(false);
       }
-    }, [verificationCode, isVerifying, onVerifyCode]);
+    }, [activeCode, isVerifying, onVerifyCode]);
 
     // Handle resend code
     const handleResendCode = useCallback(async () => {
@@ -309,12 +329,9 @@ export const OTPVerificationStep = React.forwardRef<HTMLDivElement, OTPVerificat
                   Enter Verification Code
                 </label>
                 <OTPInput
-                  value={verificationCode}
-                  onChange={() => {
-                    // onChange is required by OTPInput but parent manages state
-                    // Parent component updates via external state
-                  }}
-                  onComplete={handleVerifyCode}
+                  value={activeCode}
+                  onChange={handleCodeChange}
+                  onComplete={(completedCode) => { void handleVerifyCode(completedCode); }}
                   isLoading={isVerifying}
                   error={error}
                   autoFocus={true}
@@ -324,8 +341,8 @@ export const OTPVerificationStep = React.forwardRef<HTMLDivElement, OTPVerificat
 
               {/* Verify Button */}
               <Button
-                onClick={handleVerifyCode}
-                disabled={verifying || verificationCode.length !== 6 || isVerifying}
+                onClick={() => { void handleVerifyCode(); }}
+                disabled={verifying || activeCode.length !== 6 || isVerifying}
                 className="w-full"
                 size="lg"
                 aria-busy={isVerifying}
@@ -374,13 +391,10 @@ export const OTPVerificationStep = React.forwardRef<HTMLDivElement, OTPVerificat
         {/* ────────────────────────────────────────────────────────────────── */}
         {codeVerified && (
           <div className="space-y-4">
-            {/* Success Animation */}
+            {/* Success Icon */}
             <div className="flex justify-center">
-              <div className="relative">
-                <div className="absolute inset-0 bg-green-500 rounded-full animate-pulse opacity-20" />
-                <div className="relative flex items-center justify-center w-16 h-16 bg-green-100 dark:bg-green-900/30 rounded-full">
-                  <CheckCircle2 className="size-8 text-green-600 dark:text-green-400" />
-                </div>
+              <div className="relative flex items-center justify-center w-16 h-16 bg-green-100 dark:bg-green-900/30 rounded-full ring-4 ring-green-500/15">
+                <CheckCircle2 className="size-8 text-green-600 dark:text-green-400" />
               </div>
             </div>
 

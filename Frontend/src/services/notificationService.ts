@@ -2,7 +2,9 @@ import api from './api';
 
 export interface InAppNotification {
   id: string;
-  type: 'activity' | 'overdue' | 'attendance';
+  type: 'activity' | 'overdue' | 'attendance' | 'review_alert';
+  severity?: 'flagged' | 'needs_review';
+  kind?: 'cv' | 'ocr';
   title: string;
   description: string;
   createdAt: string;

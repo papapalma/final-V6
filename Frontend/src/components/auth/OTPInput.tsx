@@ -7,30 +7,27 @@ export interface OTPInputProps {
   value: string;
   /** Called on each digit entry */
   onChange: (value: string) => void;
-  /** Called when 6 digits entered */
+  /** Called once when 6 digits are entered */
   onComplete?: (value: string) => void;
   /** Disable during verification */
   isLoading?: boolean;
   /** Error message to display */
   error?: string;
-  /** Focus first field on mount (default: true) */
+  /** Focus input on initial mount (default: true) */
   autoFocus?: boolean;
-  /** Disable all fields */
+  /** Disable input */
   disabled?: boolean;
-  /** Single char placeholder for each field (default: "0") */
+  /** Single char placeholder for empty slots (default: "•") */
   placeholder?: string;
 }
 
+const OTP_LENGTH = 6;
+
 /**
  * OTPInput Component
- * Six separate input fields for OTP entry with excellent UX:
- * - Auto-move to next field on digit entry
- * - Auto-focus previous on backspace
- * - Paste handling: paste 6 digits and auto-fill all fields
- * - Mobile-friendly numeric keyboard (type="tel")
- * - Loading state: disabled with opacity 0.5
- * - Error state: red border when error prop provided
- * - Accessible: ARIA labels, proper focus management
+ * Single transparent native input (`autoComplete="one-time-code"`) overlaid on
+ * six visual digit slots for rock-solid mobile IME, Android Gboard/Samsung
+ * Keyboard backspace, clipboard paste, and iOS/Android Gmail OTP autofill.
  */
 export const OTPInput = React.forwardRef<HTMLDivElement, OTPInputProps>(
   (
@@ -46,260 +43,205 @@ export const OTPInput = React.forwardRef<HTMLDivElement, OTPInputProps>(
     },
     ref
   ) => {
-    const [fields, setFields] = useState<string[]>(value.slice(0, 6).split('').concat(Array(Math.max(0, 6 - value.length)).fill('')));
-    const inputRefs = useRef<(HTMLInputElement | null)[]>(Array(6).fill(null));
-    const isComplete = value.length === 6;
+    const normalizedValue = (value || '').replace(/\D/g, '').slice(0, OTP_LENGTH);
+    const isComplete = normalizedValue.length === OTP_LENGTH;
+    const isErrorState = Boolean(error);
+    const isDisabledState = disabled || isLoading;
 
-    // Call onComplete when value becomes complete
+    const inputRef = useRef<HTMLInputElement | null>(null);
+    const onCompleteRef = useRef(onComplete);
+    onCompleteRef.current = onComplete;
+
+    // Prevents re-triggering verification on parent re-renders (e.g. resend countdown ticks)
+    const lastCompletedRef = useRef<string | null>(null);
+    const hasAutoFocusedRef = useRef(false);
+    const prevErrorRef = useRef<string | undefined>(undefined);
+
+    const [isFocused, setIsFocused] = useState(false);
+    const [shakeKey, setShakeKey] = useState(0);
+
+    // Fire onComplete exactly once per newly completed 6-digit code
     useEffect(() => {
-      if (isComplete && onComplete) {
-        onComplete(value);
-      }
-    }, [isComplete, value, onComplete]);
-
-    // Update fields when value prop changes
-    useEffect(() => {
-      const newFields = value.slice(0, 6).split('').concat(Array(Math.max(0, 6 - value.length)).fill(''));
-      setFields(newFields);
-    }, [value]);
-
-    // Auto-focus first field on mount if requested
-    useEffect(() => {
-      if (autoFocus && inputRefs.current[0] && !disabled) {
-        inputRefs.current[0].focus();
-      }
-    }, [autoFocus, disabled]);
-
-    const handleChange = (index: number, char: string) => {
-      // Only allow digits
-      if (!/^\d?$/.test(char)) {
+      if (normalizedValue.length < OTP_LENGTH) {
+        lastCompletedRef.current = null;
         return;
       }
 
-      const newFields = [...fields];
-      newFields[index] = char;
-      setFields(newFields);
+      if (
+        normalizedValue.length === OTP_LENGTH &&
+        !isDisabledState &&
+        lastCompletedRef.current !== normalizedValue
+      ) {
+        lastCompletedRef.current = normalizedValue;
+        onCompleteRef.current?.(normalizedValue);
+      }
+    }, [normalizedValue, isDisabledState]);
 
-      const newValue = newFields.join('').slice(0, 6);
-      onChange(newValue);
+    // Trigger subtle error shake only when a new error message arrives
+    useEffect(() => {
+      if (error && error !== prevErrorRef.current) {
+        setShakeKey((k) => k + 1);
+      }
+      prevErrorRef.current = error;
+    }, [error]);
 
-      // Auto-move to next field
-      if (char && index < 5) {
-        inputRefs.current[index + 1]?.focus();
+    // One-shot auto-focus on initial mount (never yanks focus back on disabled/loading toggles)
+    useEffect(() => {
+      if (autoFocus && !isDisabledState && !hasAutoFocusedRef.current && inputRef.current) {
+        hasAutoFocusedRef.current = true;
+        inputRef.current.focus();
+      }
+    }, [autoFocus, isDisabledState]);
+
+    const commitDigits = (raw: string) => {
+      if (isDisabledState) return;
+      const digits = raw.replace(/\D/g, '').slice(0, OTP_LENGTH);
+      if (digits !== normalizedValue) {
+        onChange(digits);
       }
     };
 
-    const handleKeyDown = (index: number, e: React.KeyboardEvent<HTMLInputElement>) => {
-      const isBackspace = e.key === 'Backspace';
-      const isDelete = e.key === 'Delete';
-      const isArrowLeft = e.key === 'ArrowLeft';
-      const isArrowRight = e.key === 'ArrowRight';
-
-      if (isBackspace) {
-        e.preventDefault();
-
-        const newFields = [...fields];
-
-        // If current field has a value, clear it
-        if (newFields[index]) {
-          newFields[index] = '';
-          setFields(newFields);
-          onChange(newFields.join('').slice(0, 6));
-        } else if (index > 0) {
-          // Otherwise move to previous field and clear it
-          newFields[index - 1] = '';
-          setFields(newFields);
-          onChange(newFields.join('').slice(0, 6));
-          inputRefs.current[index - 1]?.focus();
-        }
-      } else if (isDelete) {
-        e.preventDefault();
-        const newFields = [...fields];
-        newFields[index] = '';
-        setFields(newFields);
-        onChange(newFields.join('').slice(0, 6));
-      } else if (isArrowLeft && index > 0) {
-        e.preventDefault();
-        inputRefs.current[index - 1]?.focus();
-      } else if (isArrowRight && index < 5) {
-        e.preventDefault();
-        inputRefs.current[index + 1]?.focus();
-      }
+    const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+      commitDigits(e.target.value);
     };
 
     const handlePaste = (e: React.ClipboardEvent<HTMLInputElement>) => {
       e.preventDefault();
-
-      const pastedData = e.clipboardData.getData('text/plain');
-      const digits = pastedData.replace(/\D/g, '').slice(0, 6);
-
+      const pastedData = e.clipboardData?.getData('text/plain') || '';
+      const digits = pastedData.replace(/\D/g, '').slice(0, OTP_LENGTH);
       if (digits.length > 0) {
-        const newFields = digits.split('').concat(Array(6 - digits.length).fill(''));
-        setFields(newFields);
-        onChange(digits);
-
-        // Auto-focus last filled field or last field
-        const lastIndex = Math.min(digits.length - 1, 5);
-        inputRefs.current[lastIndex]?.focus();
+        commitDigits(digits);
       }
     };
 
-    const isErrorState = !!error;
-    const isLoadingState = isLoading;
-    const isDisabledState = disabled || isLoadingState;
+    const handleFocus = (e: React.FocusEvent<HTMLInputElement>) => {
+      setIsFocused(true);
+      const len = e.currentTarget.value.length;
+      try {
+        e.currentTarget.setSelectionRange(len, len);
+      } catch {
+        // Ignore selection errors on unsupported input environments
+      }
+    };
 
-    return (
-      <div ref={ref} className="space-y-1">
-        {/* Input Fields */}
+    const activeSlotIndex = isFocused
+      ? Math.min(normalizedValue.length, OTP_LENGTH - 1)
+      : -1;
+
+    const renderSlot = (index: number) => {
+      const char = normalizedValue[index] || '';
+      const isFilled = Boolean(char);
+      const isActive = isFocused && !isDisabledState && activeSlotIndex === index;
+
+      return (
         <div
+          key={index}
+          data-slot="otp-digit"
+          data-index={index}
+          data-filled={isFilled ? 'true' : 'false'}
+          data-active={isActive ? 'true' : 'false'}
+          aria-hidden="true"
           className={cn(
-            'flex gap-1 transition-opacity duration-200 justify-center',
-            isLoadingState && 'opacity-50 cursor-not-allowed'
+            'relative flex h-12 w-10 sm:w-11 shrink-0 items-center justify-center rounded-lg border-2 text-base font-semibold select-none',
+            'transition-[border-color,box-shadow,background-color] duration-150',
+            'bg-input-background dark:bg-input/30',
+            isErrorState
+              ? 'border-destructive text-destructive'
+              : isComplete
+                ? 'border-emerald-500 text-foreground'
+                : isActive
+                  ? 'border-primary ring-2 ring-ring/30 text-foreground'
+                  : isFilled
+                    ? 'border-primary/60 text-foreground'
+                    : 'border-input text-muted-foreground/45'
           )}
         >
-          {/* First pair of fields */}
-          <div className="flex gap-1">
-            {[0, 1].map((index) => (
-              <input
-                key={index}
-                ref={(el) => {
-                  inputRefs.current[index] = el;
-                }}
-                type="tel"
-                inputMode="numeric"
-                maxLength={1}
-                value={fields[index] || ''}
-                onChange={(e) => handleChange(index, e.target.value)}
-                onKeyDown={(e) => handleKeyDown(index, e)}
-                onPaste={handlePaste}
-                disabled={isDisabledState}
-                aria-label={`OTP digit ${index + 1} of 6`}
-                aria-invalid={isErrorState}
-                placeholder={placeholder}
-                className={cn(
-                  'w-10 h-12 text-center text-sm font-semibold rounded border border-2 transition-all',
-                  'bg-input-background dark:bg-input/30',
-                  'focus:outline-none focus:border-primary focus:ring-2 focus:ring-ring/30',
-                  'disabled:opacity-50 disabled:cursor-not-allowed',
-                  'placeholder:text-muted-foreground/40',
-                  // Error state
-                  isErrorState && 'border-destructive focus:border-destructive focus:ring-destructive/20',
-                  // Normal state
-                  !isErrorState && 'border-input hover:border-primary/50',
-                  // Success state (all filled)
-                  isComplete && !isErrorState && 'border-green-500 focus:border-green-500 focus:ring-green-500/20'
-                )}
-              />
-            ))}
-          </div>
-
-          {/* Spacer between pairs */}
-          <div className="w-0.5" />
-
-          {/* Second pair of fields */}
-          <div className="flex gap-1">
-            {[2, 3].map((index) => (
-              <input
-                key={index}
-                ref={(el) => {
-                  inputRefs.current[index] = el;
-                }}
-                type="tel"
-                inputMode="numeric"
-                maxLength={1}
-                value={fields[index] || ''}
-                onChange={(e) => handleChange(index, e.target.value)}
-                onKeyDown={(e) => handleKeyDown(index, e)}
-                onPaste={handlePaste}
-                disabled={isDisabledState}
-                aria-label={`OTP digit ${index + 1} of 6`}
-                aria-invalid={isErrorState}
-                placeholder={placeholder}
-                className={cn(
-                  'w-10 h-12 text-center text-sm font-semibold rounded border border-2 transition-all',
-                  'bg-input-background dark:bg-input/30',
-                  'focus:outline-none focus:border-primary focus:ring-2 focus:ring-ring/30',
-                  'disabled:opacity-50 disabled:cursor-not-allowed',
-                  'placeholder:text-muted-foreground/40',
-                  // Error state
-                  isErrorState && 'border-destructive focus:border-destructive focus:ring-destructive/20',
-                  // Normal state
-                  !isErrorState && 'border-input hover:border-primary/50',
-                  // Success state (all filled)
-                  isComplete && !isErrorState && 'border-green-500 focus:border-green-500 focus:ring-green-500/20'
-                )}
-              />
-            ))}
-          </div>
-
-          {/* Spacer between pairs */}
-          <div className="w-0.5" />
-
-          {/* Third pair of fields */}
-          <div className="flex gap-1">
-            {[4, 5].map((index) => (
-              <input
-                key={index}
-                ref={(el) => {
-                  inputRefs.current[index] = el;
-                }}
-                type="tel"
-                inputMode="numeric"
-                maxLength={1}
-                value={fields[index] || ''}
-                onChange={(e) => handleChange(index, e.target.value)}
-                onKeyDown={(e) => handleKeyDown(index, e)}
-                onPaste={handlePaste}
-                disabled={isDisabledState}
-                aria-label={`OTP digit ${index + 1} of 6`}
-                aria-invalid={isErrorState}
-                placeholder={placeholder}
-                className={cn(
-                  'w-10 h-12 text-center text-sm font-semibold rounded border border-2 transition-all',
-                  'bg-input-background dark:bg-input/30',
-                  'focus:outline-none focus:border-primary focus:ring-2 focus:ring-ring/30',
-                  'disabled:opacity-50 disabled:cursor-not-allowed',
-                  'placeholder:text-muted-foreground/40',
-                  // Error state
-                  isErrorState && 'border-destructive focus:border-destructive focus:ring-destructive/20',
-                  // Normal state
-                  !isErrorState && 'border-input hover:border-primary/50',
-                  // Success state (all filled)
-                  isComplete && !isErrorState && 'border-green-500 focus:border-green-500 focus:ring-green-500/20'
-                )}
-              />
-            ))}
-          </div>
-
-          {/* Success/Error Icon */}
-          {isComplete && (
-            <div className="flex items-center justify-center ml-1">
-              {isErrorState ? (
-                <AlertCircle className="size-4 text-destructive animate-pulse" aria-hidden="true" />
-              ) : (
-                <CheckCircle2 className="size-4 text-green-500" aria-hidden="true" />
-              )}
-            </div>
+          {isFilled ? (
+            <span key={`${index}-${char}`} className="otp-slot-pop leading-none">
+              {char}
+            </span>
+          ) : isActive ? (
+            <span className="otp-caret-blink h-5 w-0.5 rounded-full bg-primary" />
+          ) : (
+            <span className="leading-none text-muted-foreground/40">{placeholder}</span>
           )}
         </div>
+      );
+    };
 
-        {/* Helper Text */}
-        {!isComplete && !error && (
-          <p className="text-xs text-muted-foreground text-center">
-            Enter the 6-digit code
-          </p>
-        )}
+    return (
+      <div ref={ref} className="w-full min-w-0 space-y-2">
+        {/* Native single-input overlay over 6 visual slots (3 + 3 grouped) */}
+        <div
+          key={shakeKey > 0 ? `otp-row-${shakeKey}` : 'otp-row'}
+          className={cn(
+            'relative mx-auto inline-flex w-full max-w-[304px] items-center justify-center gap-2 transition-opacity duration-200',
+            isLoading && 'opacity-50 cursor-not-allowed',
+            isErrorState && shakeKey > 0 && 'otp-shake'
+          )}
+          onClick={() => {
+            if (!isDisabledState) {
+              inputRef.current?.focus();
+            }
+          }}
+        >
+          <input
+            ref={inputRef}
+            type="text"
+            inputMode="numeric"
+            pattern="[0-9]*"
+            autoComplete="one-time-code"
+            enterKeyHint="done"
+            maxLength={OTP_LENGTH}
+            dir="ltr"
+            spellCheck={false}
+            autoCorrect="off"
+            autoCapitalize="none"
+            value={normalizedValue}
+            onChange={handleChange}
+            onPaste={handlePaste}
+            onFocus={handleFocus}
+            onBlur={() => setIsFocused(false)}
+            disabled={isDisabledState}
+            aria-label="6-digit verification code"
+            aria-invalid={isErrorState}
+            className="absolute inset-0 z-10 h-full w-full cursor-text bg-transparent text-base opacity-0 caret-transparent selection:bg-transparent disabled:cursor-not-allowed"
+          />
 
-        {/* Error Message */}
-        {error && (
+          {/* First 3 digits */}
+          <div className="flex items-center gap-1.5">
+            {[0, 1, 2].map(renderSlot)}
+          </div>
+
+          <span className="text-muted-foreground/40 text-xs font-semibold select-none" aria-hidden="true">
+            –
+          </span>
+
+          {/* Last 3 digits */}
+          <div className="flex items-center gap-1.5">
+            {[3, 4, 5].map(renderSlot)}
+          </div>
+        </div>
+
+        {/* Status / Helper / Error Message */}
+        {error ? (
           <div
-            className="flex items-center gap-1 text-xs text-destructive"
+            className="flex items-center justify-center gap-1.5 text-xs text-destructive"
             role="alert"
             aria-live="polite"
           >
-            <AlertCircle className="size-3 flex-shrink-0" />
+            <AlertCircle className="size-3.5 shrink-0" aria-hidden="true" />
             <span>{error}</span>
           </div>
+        ) : isComplete ? (
+          <div className="flex items-center justify-center gap-1.5 text-xs font-medium text-emerald-600 dark:text-emerald-400">
+            <CheckCircle2 className="size-3.5 shrink-0" aria-hidden="true" />
+            <span>{isLoading ? 'Verifying code...' : '6-digit code entered'}</span>
+          </div>
+        ) : (
+          <p className="text-center text-xs text-muted-foreground">
+            Enter or paste the 6-digit code
+          </p>
         )}
       </div>
     );

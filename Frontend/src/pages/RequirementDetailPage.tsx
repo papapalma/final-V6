@@ -124,6 +124,28 @@ export default function RequirementDetailPage() {
     });
   }, [user, requirementId, mode]);
 
+  // Auto-scroll to submitted trainee files when deep-linked from OCR review alert
+  React.useEffect(() => {
+    if (mode !== 'view' || isLoading || isError) return;
+    const params = new URLSearchParams(location.search);
+    if (!params.get('fileId') && params.get('filter') !== 'ocr_review') return;
+    const timer = window.setTimeout(() => {
+      const el =
+        document.getElementById('requirement-submitted-files') ||
+        document.getElementById('requirement-submissions-section');
+      if (el) {
+        const prefersReduced =
+          typeof window.matchMedia === 'function' &&
+          window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        el.scrollIntoView({
+          behavior: prefersReduced ? 'auto' : 'smooth',
+          block: 'start',
+        });
+      }
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [mode, isLoading, isError, location.search]);
+
   if ((mode === 'view' || mode === 'edit') && !id) {
     return (
       <DashboardLayout>

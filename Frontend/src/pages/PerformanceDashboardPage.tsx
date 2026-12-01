@@ -8,6 +8,16 @@ import { Button } from '../components/ui/button';
 import { Progress } from '../components/ui/progress';
 import { Skeleton } from '../components/ui/skeleton';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '../components/ui/table';
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '../components/ui/alert-dialog';
 import PaginationWrapper from '../components/PaginationWrapper';
 import {
   Activity,
@@ -86,6 +96,7 @@ export default function PerformanceDashboardPage() {
   const [data, setData] = useState<PerformanceData | null>(null);
   const [loading, setLoading] = useState(true);
   const [clearing, setClearing] = useState(false);
+  const [showClearCacheDialog, setShowClearCacheDialog] = useState(false);
   const [autoRefresh, setAutoRefresh] = useState(false);
   const [slowQueriesPage, setSlowQueriesPage] = useState(1);
   const [apiSamplesPage, setApiSamplesPage] = useState(1);
@@ -121,11 +132,11 @@ export default function PerformanceDashboardPage() {
   }, [autoRefresh, fetchData]);
 
   const handleClearCache = async () => {
-    if (!confirm('Clear the entire cache and reset pool metrics? This may temporarily slow down responses.')) return;
     setClearing(true);
     try {
       await api.delete('/admin/performance');
       toast.success('Cache cleared and metrics reset');
+      setShowClearCacheDialog(false);
       fetchData();
     } catch (error: any) {
       toast.error(error?.message || 'Failed to clear cache');
@@ -187,7 +198,7 @@ export default function PerformanceDashboardPage() {
             <Button
               variant="outline"
               size="sm"
-              onClick={handleClearCache}
+              onClick={() => setShowClearCacheDialog(true)}
               disabled={clearing}
               className="text-destructive border-destructive/30 hover:bg-destructive/10"
             >
@@ -448,6 +459,37 @@ export default function PerformanceDashboardPage() {
             </CardContent>
           </Card>
         </div>
+        {/* Clear Cache Confirmation Dialog */}
+        <AlertDialog
+          open={showClearCacheDialog}
+          onOpenChange={(open) => {
+            if (!open && !clearing) {
+              setShowClearCacheDialog(false);
+            }
+          }}
+        >
+          <AlertDialogContent className="att-modal-panel p-6 gap-4">
+            <AlertDialogHeader>
+              <AlertDialogTitle>Clear Cache &amp; Reset Metrics</AlertDialogTitle>
+              <AlertDialogDescription>
+                Clear the entire cache and reset pool metrics? This may temporarily slow down responses.
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel disabled={clearing}>Cancel</AlertDialogCancel>
+              <AlertDialogAction
+                onClick={(e) => {
+                  e.preventDefault();
+                  void handleClearCache();
+                }}
+                disabled={clearing}
+                className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+              >
+                {clearing ? 'Clearing...' : 'Clear Cache'}
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
       </div>
     </DashboardLayout>
   );

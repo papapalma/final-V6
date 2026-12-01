@@ -10,20 +10,33 @@
  *   preview -> JPEG blob -> upload -> verification pipeline without weakening prod security.
  */
 import { useEffect, useRef, useState, useCallback } from 'react';
-import { X, Camera, RotateCcw, Check, AlertCircle, Loader2, Sparkles, MapPin, MapPinOff, RefreshCw } from 'lucide-react';
+import { X, Camera, RotateCcw, Check, AlertCircle, Loader2, Sparkles, MapPin, MapPinOff, RefreshCw, ScanFace } from 'lucide-react';
 import { Button } from '../ui/button';
 import { Badge } from '../ui/badge';
 import { getGpsAccuracyInfo, type GpsCaptureState } from '../../lib/gpsFormat';
+import {
+  ensureFaceModelsLoaded,
+  evaluateLivenessObservations,
+  observeLiveVideoFrame,
+  verifyCapturedSelfie,
+  type LiveFrameObservation,
+} from '../../lib/faceVerification';
+import type {
+  CvFaceVerificationConfig,
+  SessionCvVerification,
+} from '../../types/advisory';
 
 export interface CameraModalProps {
   isOpen: boolean;
   sessionLabel: 'morning' | 'afternoon';
-  onCapture: (blob: Blob) => void;
+  onCapture: (blob: Blob, cvVerification?: SessionCvVerification | null) => void;
   onClose: () => void;
   /** Optional live GPS state pre-warmed by AttendanceSubmitFlow */
   gpsState?: GpsCaptureState;
   /** Retry GPS capture without closing the camera or losing the selfie preview */
   onRetryGps?: () => void;
+  /** Optional tenant-scoped advisory Computer Vision configuration */
+  cvConfig?: CvFaceVerificationConfig | null;
 }
 
 type CameraState = 'loading' | 'live' | 'simulated_dev' | 'preview' | 'denied' | 'unsupported';
@@ -35,17 +48,24 @@ export default function CameraModal({
   onClose,
   gpsState,
   onRetryGps,
+  cvConfig,
 }: CameraModalProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const simCanvasRef = useRef<HTMLCanvasElement>(null);
   const simRafRef = useRef<number | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const cvObservationsRef = useRef<LiveFrameObservation[]>([]);
+  const cvBusyRef = useRef(false);
 
   const [state, setState] = useState<CameraState>('loading');
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [previewBlob, setPreviewBlob] = useState<Blob | null>(null);
   const [shutterFlash, setShutterFlash] = useState(false);
+  const [cvLivePhase, setCvLivePhase] = useState<'idle' | 'loading' | 'no_face' | 'face_ready' | 'liveness_ok' | 'unavailable'>('idle');
+  const [isVerifyingCv, setIsVerifyingCv] = useState(false);
+
+  const cvEnabled = Boolean(cvConfig?.enabled);
 
   const sessionText = sessionLabel === 'morning' ? 'Morning Time In' : 'Afternoon Time Out';
 
@@ -192,6 +212,59 @@ export default function CameraModal({
     };
   }, [previewUrl]);
 
+  // Passive/advisory live Computer Vision liveness sampling (never blocks capture)
+  useEffect(() => {
+    if (!isOpen || !cvEnabled || state !== 'live') {
+      if (!isOpen || state === 'loading') {
+        cvObservationsRef.current = [];
+        setCvLivePhase('idle');
+      }
+      return;
+    }
+
+    let cancelled = false;
+    cvObservationsRef.current = [];
+    setCvLivePhase('loading');
+
+    ensureFaceModelsLoaded()
+      .then(() => {
+        if (!cancelled) setCvLivePhase('no_face');
+      })
+      .catch(() => {
+        if (!cancelled) setCvLivePhase('unavailable');
+      });
+
+    const intervalId = window.setInterval(async () => {
+      if (cancelled || cvBusyRef.current || !videoRef.current) return;
+      cvBusyRef.current = true;
+      try {
+        const obs = await observeLiveVideoFrame(videoRef.current);
+        if (cancelled || !obs) return;
+
+        // Keep rolling window of recent 24 samples (~6s)
+        const next = [...cvObservationsRef.current.slice(-23), obs];
+        cvObservationsRef.current = next;
+        const summary = evaluateLivenessObservations(next);
+
+        if (summary.status === 'passed') {
+          setCvLivePhase('liveness_ok');
+        } else if (obs.faceCount > 0) {
+          setCvLivePhase('face_ready');
+        } else {
+          setCvLivePhase('no_face');
+        }
+      } finally {
+        cvBusyRef.current = false;
+      }
+    }, 280);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
+      cvBusyRef.current = false;
+    };
+  }, [isOpen, cvEnabled, state]);
+
   const finalizeCanvasBlob = useCallback((sourceCanvas: HTMLCanvasElement) => {
     setShutterFlash(true);
     setTimeout(() => setShutterFlash(false), 160);
@@ -240,15 +313,39 @@ export default function CameraModal({
   const handleRetake = useCallback(() => {
     revokePreview();
     setPreviewBlob(null);
+    cvObservationsRef.current = [];
+    setCvLivePhase('idle');
     startCamera();
   }, [revokePreview, startCamera]);
 
-  const handleConfirm = useCallback(() => {
+  const handleConfirm = useCallback(async () => {
     if (gpsState && gpsState.status !== 'ready') return;
-    if (previewBlob) {
+    if (!previewBlob || isVerifyingCv) return;
+
+    if (!cvEnabled) {
       onCapture(previewBlob);
+      return;
     }
-  }, [previewBlob, onCapture, gpsState]);
+
+    // Passive / Advisory: compute ephemeral scalar face score, bounded by timeout, never blocks submission
+    setIsVerifyingCv(true);
+    try {
+      const liveness = evaluateLivenessObservations(cvObservationsRef.current);
+      const cvResult = await verifyCapturedSelfie({
+        selfieBlob: previewBlob,
+        referencePhotoPath: cvConfig?.reference_photo_path ?? null,
+        liveness,
+        matchThreshold: cvConfig?.config?.match_threshold,
+        reviewThreshold: cvConfig?.config?.review_threshold,
+        timeoutMs: cvConfig?.config?.liveness_timeout_ms ?? 4000,
+      });
+      onCapture(previewBlob, cvResult);
+    } catch {
+      onCapture(previewBlob, null);
+    } finally {
+      setIsVerifyingCv(false);
+    }
+  }, [previewBlob, onCapture, gpsState, cvEnabled, cvConfig, isVerifyingCv]);
 
   const handleClose = useCallback(() => {
     stopStream();
@@ -449,8 +546,49 @@ export default function CameraModal({
             </div>
 
             <p className="absolute bottom-24 left-0 right-0 text-center text-white/80 text-xs pointer-events-none">
-              Position your face within the guide
+              {cvEnabled
+                ? cvLivePhase === 'liveness_ok'
+                  ? 'Face & liveness cue detected — tap shutter to capture'
+                  : cvLivePhase === 'face_ready'
+                    ? 'Face detected — blink naturally or gently turn head'
+                    : 'Position your face within the guide'
+                : 'Position your face within the guide'}
             </p>
+
+            {cvEnabled && cvLivePhase !== 'idle' && (
+              <div
+                role="status"
+                aria-live="polite"
+                className="absolute bottom-14 left-4 right-4 z-20 flex justify-center pointer-events-none"
+              >
+                <div
+                  className={`inline-flex items-center gap-1.5 rounded-full border backdrop-blur-xs py-1 px-2.5 text-[11px] font-medium ${
+                    cvLivePhase === 'liveness_ok'
+                      ? 'border-emerald-400/50 bg-emerald-950/80 text-emerald-100'
+                      : cvLivePhase === 'face_ready'
+                        ? 'border-sky-400/50 bg-black/75 text-sky-100'
+                        : 'border-white/25 bg-black/70 text-white/85'
+                  }`}
+                >
+                  {cvLivePhase === 'loading' ? (
+                    <Loader2 className="size-3 animate-spin text-sky-300 shrink-0" />
+                  ) : (
+                    <ScanFace className="size-3 shrink-0" />
+                  )}
+                  <span>
+                    {cvLivePhase === 'loading'
+                      ? 'Loading local face check…'
+                      : cvLivePhase === 'liveness_ok'
+                        ? 'Advisory Face + Liveness Ready'
+                        : cvLivePhase === 'face_ready'
+                          ? 'Face Detected · Blink naturally'
+                          : cvLivePhase === 'unavailable'
+                            ? 'Advisory Face Check Unavailable'
+                            : 'Advisory Face Check · Looking for face'}
+                  </span>
+                </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -529,11 +667,16 @@ export default function CameraModal({
               <Button
                 size="lg"
                 onClick={handleConfirm}
-                disabled={isGpsBlocked}
+                disabled={isGpsBlocked || isVerifyingCv}
                 className="gap-2 py-3 px-5 bg-emerald-500 hover:bg-emerald-600 disabled:bg-emerald-500/40 disabled:text-white/70 text-white border-0"
                 aria-label="Confirm selfie"
               >
-                {gpsState?.status === 'locating' ? (
+                {isVerifyingCv ? (
+                  <>
+                    <Loader2 className="size-4 animate-spin" />
+                    Verifying Selfie…
+                  </>
+                ) : gpsState?.status === 'locating' ? (
                   <>
                     <Loader2 className="size-4 animate-spin" />
                     Waiting for GPS…

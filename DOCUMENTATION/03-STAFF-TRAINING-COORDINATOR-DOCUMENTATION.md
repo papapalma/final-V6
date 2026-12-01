@@ -192,10 +192,14 @@ Training Coordinators have:
    - How many marked attendance
    - Overall percentage for each program
 
-4. **Review records**
-   - See each trainee's status
-   - Click to view or edit record
-   - Photos, time stamps visible
+4. **Review records & Advisory CV / OCR Badges**
+   - See each trainee's status and click any record to open **Attendance Details**
+   - When the tenant enables `cv_face_verification`, each self-service selfie displays an advisory badge:
+     - **Green (`CV Verified`)**: Single face matched profile photo above threshold with blink/head-turn liveness passed
+     - **Amber (`CV Review`)**: Borderline similarity, unverified liveness, multiple faces, or no reference profile photo on file
+     - **Red (`CV Flagged`)**: No human face detected or similarity below review threshold
+   - When `ocr_document_screening` is enabled on requirements, submitted images show an expandable **OCR Advisory Badge** (`OCR Likely Valid`, `OCR Review`, `OCR Flagged`, or `PDF · Manual Check`) with blur sharpness, matched document keywords, and fuzzy trainee-name match score.
+   - All CV and OCR signals are **strictly advisory** — staff review and manual override remain authoritative.
 
 ---
 

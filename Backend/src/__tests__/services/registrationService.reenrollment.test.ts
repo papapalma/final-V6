@@ -165,6 +165,7 @@ describe('RegistrationService — Existing Trainee Multi-Program Re-Enrollment',
         user_id: existingUserId,
         registration_status: 'pending',
         status: 'inactive',
+        deleted_at: null,
       })
     );
     expect(enrollmentsInsertSpy).toHaveBeenCalledWith(
@@ -423,5 +424,84 @@ describe('RegistrationService — Existing Trainee Multi-Program Re-Enrollment',
     expect(registrations).toHaveLength(1);
     expect(registrations[0].program_id).toBe('prog-new-222');
     expect((registrations[0] as any).program?.name).toBe('New Target Program');
+  });
+
+  it('clears deleted_at when approveRegistration completes a previously soft-deleted trainee', async () => {
+    const traineesUpdateSpy = jest.fn().mockReturnValue({
+      eq: jest.fn().mockResolvedValue({ error: null }),
+    });
+
+    (supabaseAdmin.from as jest.Mock).mockImplementation((table: string) => {
+      if (table === 'trainees') {
+        return {
+          select: jest.fn().mockReturnValue({
+            eq: jest.fn().mockReturnValue({
+              single: jest.fn().mockResolvedValue({
+                data: {
+                  id: existingTraineeId,
+                  tenant_id: tenantId,
+                  email: sampleRegistrationInput.email,
+                  first_name: 'Maria',
+                  last_name: 'Santos',
+                  registration_status: 'pending',
+                  created_at: '2026-09-15T00:00:00Z',
+                  enrollments: [{ program_id: 'prog-new-222', status: 'enrolled', enrollment_date: '2026-11-25' }],
+                },
+                error: null,
+              }),
+            }),
+          }),
+          update: traineesUpdateSpy,
+        };
+      }
+
+      if (table === 'users') {
+        return {
+          select: jest.fn().mockReturnValue({
+            eq: jest.fn().mockReturnValue({
+              is: jest.fn().mockReturnValue({
+                maybeSingle: jest.fn().mockResolvedValue({
+                  data: { id: existingUserId, email: sampleRegistrationInput.email },
+                  error: null,
+                }),
+              }),
+            }),
+          }),
+        };
+      }
+
+      if (table === 'users_tenants' || table === 'trainee_accounts') {
+        return {
+          select: jest.fn().mockReturnValue({
+            eq: jest.fn().mockReturnValue({
+              eq: jest.fn().mockReturnValue({
+                maybeSingle: jest.fn().mockResolvedValue({ data: { user_id: existingUserId }, error: null }),
+              }),
+            }),
+          }),
+        };
+      }
+
+      if (table === 'pending_registration_passwords' || table === 'pending_registration_usernames') {
+        return {
+          delete: jest.fn().mockReturnValue({
+            eq: jest.fn().mockResolvedValue({ error: null }),
+          }),
+        };
+      }
+
+      return {};
+    });
+
+    await service.approveRegistration(existingTraineeId, 'admin-1');
+
+    expect(traineesUpdateSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        registration_status: 'completed',
+        user_id: existingUserId,
+        status: 'active',
+        deleted_at: null,
+      })
+    );
   });
 });

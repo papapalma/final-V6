@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { Plus, Trash2, Calendar, AlertCircle } from 'lucide-react';
 import DashboardLayout from '../components/DashboardLayout';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card';
@@ -7,15 +7,41 @@ import { Input } from '../components/ui/input';
 import { Label } from '../components/ui/label';
 import { Textarea } from '../components/ui/textarea';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from '../components/ui/dialog';
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '../components/ui/alert-dialog';
+import {
+  Pagination,
+  PaginationContent,
+  PaginationEllipsis,
+  PaginationItem,
+  PaginationLink,
+  PaginationNext,
+  PaginationPrevious,
+} from '../components/ui/pagination';
+import PaginationWrapper from '../components/PaginationWrapper';
 import { toast } from 'sonner';
 import nonAttendanceDateService, { type NonAttendanceDate } from '../services/nonAttendanceDateService';
 import { ListSkeleton } from '../components/LoadingSkeletons';
+
+const DATES_PER_MONTH_PAGE = 15;
 
 export default function NonAttendanceDatesPage() {
   const [dates, setDates] = useState<NonAttendanceDate[]>([]);
   const [loading, setLoading] = useState(true);
   const [showAddModal, setShowAddModal] = useState(false);
   const [showGenerateModal, setShowGenerateModal] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<NonAttendanceDate | null>(null);
+  const [isDeleting, setIsDeleting] = useState(false);
+  const [currentPage, setCurrentPage] = useState(1);
+  const [monthItemPage, setMonthItemPage] = useState(1);
   
   const [formData, setFormData] = useState({
     date: '',
@@ -65,44 +91,85 @@ export default function NonAttendanceDatesPage() {
     }
   };
 
-  const handleDelete = async (id: string) => {
-    if (!confirm('Are you sure you want to delete this excluded date?')) return;
-    
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget) return;
+
+    setIsDeleting(true);
     try {
-      await nonAttendanceDateService.deleteNonAttendanceDate(id);
+      await nonAttendanceDateService.deleteNonAttendanceDate(deleteTarget.id);
       toast.success('Date deleted successfully');
-      loadDates();
+      setDeleteTarget(null);
+      await loadDates();
     } catch (error: any) {
       toast.error(error?.message || 'Failed to delete date');
+    } finally {
+      setIsDeleting(false);
     }
   };
 
   const formatDate = (dateString: string) => {
     const date = new Date(dateString);
-    return date.toLocaleDateString('en-US', { 
-      year: 'numeric', 
-      month: 'long', 
+    return date.toLocaleDateString('en-US', {
+      year: 'numeric',
+      month: 'long',
       day: 'numeric',
-      weekday: 'long'
+      weekday: 'long',
     });
   };
 
-  const groupDatesByMonth = () => {
-    const grouped: { [key: string]: NonAttendanceDate[] } = {};
-    dates.forEach(date => {
-      const monthYear = new Date(date.date).toLocaleDateString('en-US', { 
-        year: 'numeric', 
-        month: 'long' 
+  const groupedMonths = useMemo(() => {
+    const sorted = [...dates].sort(
+      (a, b) => new Date(a.date).getTime() - new Date(b.date).getTime(),
+    );
+    const groups = new Map<string, NonAttendanceDate[]>();
+    sorted.forEach((date) => {
+      const monthYear = new Date(date.date).toLocaleDateString('en-US', {
+        year: 'numeric',
+        month: 'long',
       });
-      if (!grouped[monthYear]) {
-        grouped[monthYear] = [];
+      const existing = groups.get(monthYear);
+      if (existing) {
+        existing.push(date);
+      } else {
+        groups.set(monthYear, [date]);
       }
-      grouped[monthYear].push(date);
     });
-    return grouped;
-  };
+    return Array.from(groups, ([monthYear, monthDates]) => ({
+      monthYear,
+      dates: monthDates,
+    }));
+  }, [dates]);
 
-  const groupedDates = groupDatesByMonth();
+  const totalPages = Math.max(1, groupedMonths.length);
+  const safeCurrentPage = Math.min(currentPage, totalPages);
+
+  useEffect(() => {
+    if (currentPage > totalPages) {
+      setCurrentPage(totalPages);
+    }
+  }, [currentPage, totalPages]);
+
+  const activeMonthGroup = groupedMonths[safeCurrentPage - 1];
+  const activeMonthDates = activeMonthGroup?.dates ?? [];
+  const monthItemTotalPages = Math.max(
+    1,
+    Math.ceil(activeMonthDates.length / DATES_PER_MONTH_PAGE),
+  );
+  const safeMonthItemPage = Math.min(monthItemPage, monthItemTotalPages);
+  const visibleMonthDates = activeMonthDates.slice(
+    (safeMonthItemPage - 1) * DATES_PER_MONTH_PAGE,
+    safeMonthItemPage * DATES_PER_MONTH_PAGE,
+  );
+
+  useEffect(() => {
+    setMonthItemPage(1);
+  }, [safeCurrentPage]);
+
+  useEffect(() => {
+    if (monthItemPage > monthItemTotalPages) {
+      setMonthItemPage(monthItemTotalPages);
+    }
+  }, [monthItemPage, monthItemTotalPages]);
 
   return (
     <DashboardLayout>
@@ -157,42 +224,120 @@ export default function NonAttendanceDatesPage() {
           </Card>
         ) : (
           <div className="space-y-4">
-            {Object.keys(groupedDates).sort((a, b) => new Date(a).getTime() - new Date(b).getTime()).map(monthYear => (
-              <Card key={monthYear}>
+            {activeMonthGroup && (
+              <Card key={activeMonthGroup.monthYear}>
                 <CardHeader>
-                  <CardTitle className="text-lg">{monthYear}</CardTitle>
-                  <CardDescription>{groupedDates[monthYear].length} excluded dates</CardDescription>
+                  <CardTitle className="text-lg">{activeMonthGroup.monthYear}</CardTitle>
+                  <CardDescription>
+                    {activeMonthGroup.dates.length} excluded{' '}
+                    {activeMonthGroup.dates.length === 1 ? 'date' : 'dates'}
+                  </CardDescription>
                 </CardHeader>
                 <CardContent>
                   <div className="space-y-2">
-                    {groupedDates[monthYear]
-                      .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime())
-                      .map(date => (
-                        <div 
+                    {visibleMonthDates.map((date) => {
+                      const trimmedDescription = date.description?.trim();
+                      const showDescription =
+                        Boolean(trimmedDescription) &&
+                        trimmedDescription!.toLowerCase() !== date.reason.trim().toLowerCase();
+
+                      return (
+                        <div
                           key={date.id}
                           className="flex items-start justify-between gap-3 rounded-lg border bg-muted/30 p-3 transition-colors hover:bg-muted/50"
                         >
                           <div className="min-w-0 flex-1">
                             <div className="font-medium">{formatDate(date.date)}</div>
                             <div className="text-sm text-muted-foreground">{date.reason}</div>
-                            {date.description && (
-                              <div className="text-xs text-muted-foreground mt-1">{date.description}</div>
+                            {showDescription && (
+                              <div className="text-xs text-muted-foreground mt-1">{trimmedDescription}</div>
                             )}
                           </div>
                           <Button
                             variant="ghost"
                             size="sm"
-                            onClick={() => handleDelete(date.id)}
+                            aria-label={`Delete ${formatDate(date.date)}`}
+                            onClick={() => setDeleteTarget(date)}
                             className="shrink-0 text-red-600 hover:bg-red-50 hover:text-red-700"
                           >
                             <Trash2 className="size-4" />
                           </Button>
                         </div>
-                      ))}
+                      );
+                    })}
                   </div>
                 </CardContent>
+                {monthItemTotalPages > 1 && (
+                  <div className="border-t bg-muted/30 px-6 py-3">
+                    <PaginationWrapper
+                      currentPage={safeMonthItemPage}
+                      totalPages={monthItemTotalPages}
+                      onPageChange={setMonthItemPage}
+                      itemsCount={activeMonthDates.length}
+                      itemsPerPage={DATES_PER_MONTH_PAGE}
+                    />
+                  </div>
+                )}
               </Card>
-            ))}
+            )}
+
+            {totalPages > 1 && (
+              <div className="flex flex-col gap-3 border-t pt-4 sm:flex-row sm:items-center sm:justify-between">
+                <p className="text-center text-xs text-muted-foreground sm:text-left sm:whitespace-nowrap">
+                  Month {safeCurrentPage} of {totalPages} • {dates.length} excluded{' '}
+                  {dates.length === 1 ? 'date' : 'dates'} total
+                </p>
+                <Pagination aria-label="Month pagination" className="w-full sm:w-auto">
+                  <PaginationContent className="sm:justify-end">
+                    <PaginationItem>
+                      <PaginationPrevious
+                        onClick={() => setCurrentPage((prev) => Math.max(1, prev - 1))}
+                        className={safeCurrentPage === 1 ? 'pointer-events-none opacity-50' : 'cursor-pointer'}
+                      />
+                    </PaginationItem>
+
+                    {Array.from({ length: totalPages }, (_, i) => i + 1).map((page) => {
+                      if (
+                        page === 1 ||
+                        page === totalPages ||
+                        (page >= safeCurrentPage - 1 && page <= safeCurrentPage + 1)
+                      ) {
+                        return (
+                          <PaginationItem key={page}>
+                            <PaginationLink
+                              onClick={() => setCurrentPage(page)}
+                              isActive={safeCurrentPage === page}
+                              className="cursor-pointer"
+                            >
+                              {page}
+                            </PaginationLink>
+                          </PaginationItem>
+                        );
+                      }
+
+                      if (page === safeCurrentPage - 2 || page === safeCurrentPage + 2) {
+                        return (
+                          <PaginationItem key={`ellipsis-${page}`}>
+                            <PaginationEllipsis />
+                          </PaginationItem>
+                        );
+                      }
+
+                      return null;
+                    })}
+
+                    <PaginationItem>
+                      <PaginationNext
+                        onClick={() => setCurrentPage((prev) => Math.min(totalPages, prev + 1))}
+                        className={
+                          safeCurrentPage === totalPages ? 'pointer-events-none opacity-50' : 'cursor-pointer'
+                        }
+                      />
+                    </PaginationItem>
+                  </PaginationContent>
+                </Pagination>
+              </div>
+            )}
           </div>
         )}
 
@@ -281,6 +426,41 @@ export default function NonAttendanceDatesPage() {
             </div>
           </DialogContent>
         </Dialog>
+        {/* Delete Excluded Date Confirmation Dialog */}
+        <AlertDialog
+          open={deleteTarget !== null}
+          onOpenChange={(open) => {
+            if (!open && !isDeleting) {
+              setDeleteTarget(null);
+            }
+          }}
+        >
+          <AlertDialogContent className="att-modal-panel p-6 gap-4">
+            <AlertDialogHeader>
+              <AlertDialogTitle>Delete Excluded Date</AlertDialogTitle>
+              <AlertDialogDescription>
+                Are you sure you want to delete{' '}
+                <span className="font-medium text-foreground">
+                  {deleteTarget ? formatDate(deleteTarget.date) : 'this date'}
+                </span>
+                {deleteTarget?.reason ? ` (${deleteTarget.reason})` : ''}? Attendance will no longer exclude this date.
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel disabled={isDeleting}>Cancel</AlertDialogCancel>
+              <AlertDialogAction
+                onClick={(e) => {
+                  e.preventDefault();
+                  void handleConfirmDelete();
+                }}
+                disabled={isDeleting}
+                className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+              >
+                {isDeleting ? 'Deleting...' : 'Delete'}
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
       </div>
     </DashboardLayout>
   );

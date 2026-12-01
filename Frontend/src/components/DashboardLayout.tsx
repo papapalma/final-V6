@@ -1,6 +1,5 @@
 import { ReactNode, useState, useEffect, useMemo, memo, Suspense } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
-import * as DialogPrimitive from '@radix-ui/react-dialog';
 import { motion } from 'motion/react';
 import { useAuth } from '../contexts/AuthContext';
 import { useBranding } from '../contexts/BrandingContext';
@@ -8,6 +7,7 @@ import { useTheme } from '../contexts/ThemeContext';
 import { useLanguage, TranslationKey } from '../contexts/LanguageContext';
 import { usePortalDomLocalizer } from '../i18n/portalDomLocalizer';
 import { useMessenger } from '../contexts/MessengerContext';
+import { useReviewAlerts } from '../contexts/ReviewAlertsContext';
 import { BrandLogo } from './BrandLogo';
 import { TraineeMessengerDrawer } from './messenger/TraineeMessengerDrawer';
 import { getRoleDisplayName, getRoleBadgeColor } from '../utils/roles';
@@ -52,8 +52,6 @@ import {
   Trash2,
   Megaphone,
   MessageSquare,
-  Menu,
-  X,
 } from 'lucide-react';
 import {
   DropdownMenu,
@@ -110,11 +108,18 @@ const NAVIGATION_ARRAYS = {
     { name: 'Dashboard', labelKey: 'nav.dashboard', href: '/trainee/dashboard', icon: LayoutDashboard },
     // Attendance is now in the program details modal
     // { name: 'Attendance', href: '/trainee/attendance', icon: Calendar },
-    { name: 'Profile', labelKey: 'nav.profile', href: '/trainee/profile', icon: User },
     { name: 'Programs', labelKey: 'nav.programs', href: '/trainee/programs', icon: GraduationCap },
     { name: 'Applications', labelKey: 'nav.applications', href: '/trainee/applications', icon: ClipboardList },
     { name: 'Messenger', labelKey: 'nav.messenger', href: '/messages', icon: MessageSquare },
-    { name: 'Settings', labelKey: 'nav.settings', href: '/settings', icon: Settings },
+    {
+      name: 'Settings',
+      labelKey: 'nav.settings',
+      icon: Settings,
+      children: [
+        { name: 'Preferences', labelKey: 'nav.preferences', href: '/settings', icon: Settings },
+        { name: 'Profile', labelKey: 'nav.profile', href: '/trainee/profile', icon: User },
+      ],
+    },
   ] as NavItem[],
   superAdmin: [
     { name: 'Dashboard', labelKey: 'nav.dashboard', href: '/super-admin', icon: ActivityIcon },
@@ -154,14 +159,29 @@ const filterNavigation = (nav: NavItem[], hasPermission: (perm: any) => boolean,
 };
 
 // Memoized Sidebar Logo Component
-const SidebarLogo = memo(({ companyName, tagline, user, fallbackTagline }: { companyName: string; tagline: string; user: any; fallbackTagline: string }) => {
+interface SidebarLogoProps {
+  companyName: string;
+  tagline: string;
+  user?: { tenantName?: string | null } | null;
+  fallbackTagline: string;
+  className?: string;
+}
+
+const SidebarLogo = memo(({ companyName, tagline, user, fallbackTagline, className }: SidebarLogoProps) => {
   const displayName = user?.tenantName || companyName || 'Bongabong MDC';
   return (
-    <div className="flex h-16 shrink-0 items-center gap-3">
+    <div className={`flex min-h-16 min-w-0 items-center gap-3 py-2 ${className ?? ''}`}>
       <BrandLogo size="sm" companyName={displayName} />
-      <div className="min-w-0">
-        <h3 className="text-sm font-bold text-foreground truncate">{displayName}</h3>
-        <p className="text-xs font-medium text-muted-foreground truncate max-w-[140px]">{tagline || fallbackTagline}</p>
+      <div className="min-w-0 flex-1">
+        <h3
+          title={displayName}
+          className="text-sm font-bold leading-tight tracking-[-0.01em] text-foreground line-clamp-2 break-words"
+        >
+          {displayName}
+        </h3>
+        <p className="mt-0.5 text-xs font-medium text-muted-foreground truncate">
+          {tagline || fallbackTagline}
+        </p>
       </div>
     </div>
   );
@@ -169,14 +189,23 @@ const SidebarLogo = memo(({ companyName, tagline, user, fallbackTagline }: { com
 SidebarLogo.displayName = 'SidebarLogo';
 
 // Memoized Navigation Item Component
-const NavItemComponent = memo(({ item, isActive, isChildActive, onToggle, openDropdown, badgeCount, t }: any) => {
+const NavItemComponent = memo(({ item, isActive, isChildActive, onToggle, openDropdown, badgeCount, childBadges, t }: any) => {
   const displayLabel = item.labelKey ? t(item.labelKey) : item.name;
   if (item.children) {
+    const childrenBadgeTotal = item.children.reduce(
+      (sum: number, child: NavItem) => sum + (child.href && childBadges?.[child.href] ? childBadges[child.href] : 0),
+      0
+    );
+    const parentAriaLabel =
+      childrenBadgeTotal > 0
+        ? formatBadgeAriaLabel(displayLabel, childrenBadgeTotal, 'item needing review', 'items needing review')
+        : undefined;
     return (
       <div>
         <button
           onClick={() => onToggle(item.name)}
-          className={`ds-nav-item flex w-full items-center justify-between gap-x-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
+          aria-label={parentAriaLabel}
+          className={`ds-nav-item flex min-h-11 lg:min-h-9 w-full items-center justify-between gap-x-3 rounded-lg px-3 py-2 text-sm font-medium transition-[background-color,color,transform] duration-150 ease-out active:scale-[0.98] motion-reduce:active:scale-100 ${
             isChildActive(item)
               ? 'is-active bg-primary/10 text-primary font-semibold'
               : 'text-muted-foreground hover:bg-muted hover:text-foreground'
@@ -186,13 +215,21 @@ const NavItemComponent = memo(({ item, isActive, isChildActive, onToggle, openDr
             <item.icon className="size-4.5 shrink-0" />
             {displayLabel}
           </div>
-          <ChevronDown className={`size-4 transition-transform ${
-            openDropdown === item.name ? 'rotate-180' : ''
-          }`} />
+          <div className="flex items-center gap-2 shrink-0">
+            <NotificationBadge
+              variant="count"
+              count={childrenBadgeTotal}
+              position="inline"
+              ringClassName="ring-card"
+            />
+            <ChevronDown className={`size-4 transition-transform ${
+              openDropdown === item.name ? 'rotate-180' : ''
+            }`} />
+          </div>
         </button>
         {openDropdown === item.name && (
           <motion.ul
-            initial={{ height: 0, opacity: 0 }}
+            initial={isChildActive(item) ? false : { height: 0, opacity: 0 }}
             animate={{ height: 'auto', opacity: 1 }}
             exit={{ height: 0, opacity: 0 }}
             transition={{ duration: 0.2, ease: "easeOut" }}
@@ -200,18 +237,34 @@ const NavItemComponent = memo(({ item, isActive, isChildActive, onToggle, openDr
           >
             {item.children.map((child: NavItem) => {
               const childLabel = child.labelKey ? t(child.labelKey) : child.name;
+              const childActive = isActive(child.href!);
+              const childBadgeCount = child.href && childBadges?.[child.href] ? childBadges[child.href] : 0;
+              const childAriaLabel =
+                childBadgeCount > 0
+                  ? formatBadgeAriaLabel(childLabel, childBadgeCount, 'document needing OCR review', 'documents needing OCR review')
+                  : undefined;
               return (
                 <li key={child.name}>
                   <Link
                     to={child.href!}
-                    className={`ds-nav-item flex items-center gap-x-3 rounded-lg px-3 py-2 text-xs font-medium transition-colors ${
-                      isActive(child.href!)
+                    aria-label={childAriaLabel}
+                    className={`ds-nav-item flex min-h-11 lg:min-h-8 items-center justify-between gap-x-3 rounded-lg px-3 py-2 text-xs font-medium transition-[background-color,color,transform] duration-150 ease-out active:scale-[0.98] motion-reduce:active:scale-100 ${
+                      childActive
                         ? 'is-active bg-primary text-primary-foreground font-semibold shadow-sm'
                         : 'text-muted-foreground hover:bg-muted hover:text-foreground'
                     }`}
                   >
-                    <child.icon className="size-4 shrink-0" />
-                    {childLabel}
+                    <div className="flex items-center gap-x-3 min-w-0">
+                      <child.icon className="size-4 shrink-0" />
+                      <span className="truncate">{childLabel}</span>
+                    </div>
+                    <NotificationBadge
+                      variant="count"
+                      count={childBadgeCount}
+                      size="sm"
+                      position="inline"
+                      ringClassName={childActive ? 'ring-primary-foreground/40' : 'ring-card'}
+                    />
                   </Link>
                 </li>
               );
@@ -229,7 +282,11 @@ const NavItemComponent = memo(({ item, isActive, isChildActive, onToggle, openDr
       ? formatBadgeAriaLabel(
           displayLabel,
           numericBadgeCount,
-          item.href === '/messages' ? 'unread message' : 'pending item',
+          item.href === '/messages'
+            ? 'unread message'
+            : item.href === '/programs'
+              ? 'attendance review'
+              : 'pending item',
         )
       : undefined;
 
@@ -237,7 +294,7 @@ const NavItemComponent = memo(({ item, isActive, isChildActive, onToggle, openDr
     <Link
       to={item.href!}
       aria-label={navAriaLabel}
-      className={`ds-nav-item flex items-center justify-between gap-x-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
+      className={`ds-nav-item flex min-h-11 lg:min-h-9 items-center justify-between gap-x-3 rounded-lg px-3 py-2 text-sm font-medium transition-[background-color,color,transform] duration-150 ease-out active:scale-[0.98] motion-reduce:active:scale-100 ${
         isCurrentActive
           ? 'is-active bg-primary text-primary-foreground font-semibold shadow-sm'
           : 'text-muted-foreground hover:bg-muted hover:text-foreground'
@@ -316,8 +373,12 @@ export default function DashboardLayout({ children, title }: DashboardLayoutProp
   const { isDark, toggleTheme } = useTheme();
   const { language, toggleLanguage, t, tx } = useLanguage();
   usePortalDomLocalizer(language, isAuthenticated && !!user);
-  const [openDropdown, setOpenDropdown] = useState<string | null>(null);
-  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const [openDropdown, setOpenDropdown] = useState<string | null>(
+    () =>
+      [...NAVIGATION_ARRAYS.desktop, ...NAVIGATION_ARRAYS.trainee].find((item) =>
+        item.children?.some((child) => child.href === location.pathname)
+      )?.name ?? null
+  );
   const [logoutDialogOpen, setLogoutDialogOpen] = useState(false);
   const [traineeAttendancePinned, setTraineeAttendancePinned] = useState<boolean>(() =>
     isDashboardAttendancePinned()
@@ -347,13 +408,13 @@ export default function DashboardLayout({ children, title }: DashboardLayoutProp
     return 0;
   });
   const { totalUnreadCount } = useMessenger();
+  const { cvTotal, ocrTotal } = useReviewAlerts();
+  const sidebarChildBadges = useMemo(
+    () => (ocrTotal > 0 ? { '/admin/requirements': ocrTotal } : undefined),
+    [ocrTotal]
+  );
   const [showBottomNav, setShowBottomNav] = useState(true);
   const [lastScrollY, setLastScrollY] = useState(0);
-
-  // Auto-close tablet/mobile navigation drawer on route change
-  useEffect(() => {
-    setMobileDrawerOpen(false);
-  }, [location.pathname]);
 
   // Handle scroll to show/hide bottom nav
   useEffect(() => {
@@ -446,8 +507,7 @@ export default function DashboardLayout({ children, title }: DashboardLayoutProp
   }, []);
 
   const openLogoutDialog = () => {
-    setMobileDrawerOpen(false);
-    // Defer opening AlertDialog by one tick so DropdownMenu / Sheet restores body pointer-events first
+    // Defer opening AlertDialog by one tick so DropdownMenu restores body pointer-events first
     setTimeout(() => {
       unlockDocumentInteraction();
       setLogoutDialogOpen(true);
@@ -456,7 +516,6 @@ export default function DashboardLayout({ children, title }: DashboardLayoutProp
 
   const confirmLogout = async () => {
     setLogoutDialogOpen(false);
-    setMobileDrawerOpen(false);
     unlockDocumentInteraction();
     await logout();
     unlockDocumentInteraction();
@@ -511,7 +570,13 @@ export default function DashboardLayout({ children, title }: DashboardLayoutProp
       <aside className="hidden lg:fixed lg:inset-y-0 lg:flex lg:w-64 lg:flex-col no-print">
         <div className="ds-sidebar flex grow flex-col gap-y-6 overflow-y-auto border-r border-border bg-card px-6 pb-4">
           {/* Logo */}
-          <SidebarLogo companyName={companyName} tagline={tagline} user={user} fallbackTagline={t('nav.trainingCenterFallback')} />
+          <SidebarLogo
+            companyName={companyName}
+            tagline={tagline}
+            user={user}
+            fallbackTagline={t('nav.trainingCenterFallback')}
+            className="w-full shrink-0"
+          />
 
           {/* Navigation */}
           <nav className="flex flex-1 flex-col" aria-label={t('nav.mainNavAria')}>
@@ -530,8 +595,11 @@ export default function DashboardLayout({ children, title }: DashboardLayoutProp
                         ? pendingRegistrationCount
                         : item.href === '/messages'
                         ? totalUnreadCount
+                        : item.href === '/programs'
+                        ? cvTotal
                         : undefined
                     }
+                    childBadges={sidebarChildBadges}
                   />
                 </li>
               ))}
@@ -551,204 +619,167 @@ export default function DashboardLayout({ children, title }: DashboardLayoutProp
         </div>
       </aside>
 
-      {/* Tablet & Mobile Slide-Over Navigation Drawer (< 1024px) */}
-      <DialogPrimitive.Root open={mobileDrawerOpen} onOpenChange={setMobileDrawerOpen}>
-        <DialogPrimitive.Portal>
-          <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 duration-200 lg:hidden no-print" />
-          <DialogPrimitive.Content
-            aria-describedby={undefined}
-            className="fixed inset-y-0 left-0 z-50 flex w-72 max-w-[85vw] flex-col border-r border-border bg-card shadow-2xl data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:slide-out-to-left data-[state=open]:slide-in-from-left duration-200 lg:hidden no-print"
+      {/* Mobile & Tablet Bottom Navigation (< 1024px) */}
+      {(() => {
+        const bottomNavLimit = mobileMenuItems.length > 5 ? 4 : 5;
+        const primaryBottomItems = mobileMenuItems.slice(0, bottomNavLimit);
+        const overflowItems = mobileMenuItems.slice(bottomNavLimit);
+        const isOverflowActive = overflowItems.some((item) => item.href && isActive(item.href));
+        const hasAlertInMore = overflowItems.some(
+          (item) =>
+            (item.href === '/registrations' && pendingRegistrationCount > 0) ||
+            (item.href === '/messages' && totalUnreadCount > 0) ||
+            (item.href === '/programs' && cvTotal > 0) ||
+            (item.href === '/admin/requirements' && ocrTotal > 0)
+        );
+
+        return (
+          <nav
+            aria-label={t('nav.mobileNavAria')}
+            className={`${!isAuthReady ? 'hidden' : 'lg:hidden fixed'} bottom-0 left-0 right-0 z-50 border-t border-border bg-card shadow-lg transition-transform duration-300 ease-[cubic-bezier(0.32,0.72,0,1)] motion-reduce:transition-none no-print ${
+              showBottomNav ? 'translate-y-0' : 'translate-y-full'
+            }`}
           >
-            <DialogPrimitive.Title className="sr-only">{t('nav.navigationMenuSr')}</DialogPrimitive.Title>
-            <div className="flex items-center justify-between border-b border-border px-6">
-              <SidebarLogo companyName={companyName} tagline={tagline} user={user} fallbackTagline={t('nav.trainingCenterFallback')} />
-              <DialogPrimitive.Close asChild>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  aria-label={t('nav.closeNavMenuAria')}
-                  className="shrink-0"
-                >
-                  <X className="size-5" />
-                </Button>
-              </DialogPrimitive.Close>
-            </div>
-            <div className="flex grow flex-col gap-y-6 overflow-y-auto px-6 py-4">
-              <nav className="flex flex-1 flex-col" aria-label={t('nav.drawerNavAria')}>
-                <ul className="flex flex-1 flex-col gap-y-1">
-                  {filteredNavigation.map((item) => (
-                    <li key={item.name}>
-                      <NavItemComponent
-                        item={item}
-                        isActive={isActive}
-                        isChildActive={isChildActive}
-                        onToggle={toggleDropdown}
-                        openDropdown={openDropdown}
-                        t={t}
-                        badgeCount={
-                          item.href === '/registrations'
-                            ? pendingRegistrationCount
-                            : item.href === '/messages'
-                            ? totalUnreadCount
-                            : undefined
-                        }
-                      />
-                    </li>
-                  ))}
-                </ul>
-              </nav>
-              <UserProfileSection
-                user={user}
-                isDark={isDark}
-                toggleTheme={toggleTheme}
-                language={language}
-                toggleLanguage={toggleLanguage}
-                t={t}
-                openLogoutDialog={openLogoutDialog}
-              />
-            </div>
-          </DialogPrimitive.Content>
-        </DialogPrimitive.Portal>
-      </DialogPrimitive.Root>
+            <div className="flex h-16 w-full items-stretch">
+              {primaryBottomItems.map((item) => {
+                const isCurrentActive = item.href && isActive(item.href);
+                const mobileLabel = item.labelKey ? t(item.labelKey) : item.name;
+                const itemBadgeCount =
+                  item.href === '/registrations'
+                    ? pendingRegistrationCount
+                    : item.href === '/messages'
+                    ? totalUnreadCount
+                    : item.href === '/programs'
+                    ? cvTotal
+                    : item.href === '/admin/requirements'
+                    ? ocrTotal
+                    : 0;
+                const mobileItemAriaLabel =
+                  itemBadgeCount > 0
+                    ? formatBadgeAriaLabel(
+                        mobileLabel,
+                        itemBadgeCount,
+                        item.href === '/messages'
+                          ? 'unread message'
+                          : item.href === '/programs'
+                            ? 'attendance review'
+                            : item.href === '/admin/requirements'
+                              ? 'document review'
+                              : 'pending item',
+                      )
+                    : undefined;
 
-      {/* Mobile Bottom Navigation (< 768px) */}
-      <nav
-        aria-label={t('nav.mobileNavAria')}
-        className={`${!isAuthReady ? 'hidden' : 'md:hidden fixed'} bottom-0 left-0 right-0 z-50 border-t border-border bg-card shadow-lg transition-transform duration-300 ease-out no-print ${
-          showBottomNav ? 'translate-y-0' : 'translate-y-full'
-        }`}
-      >
-        <div className="flex h-16 w-full items-stretch">
-          {mobileMenuItems.slice(0, 5).map((item) => {
-            const isCurrentActive = item.href && isActive(item.href);
-            const mobileLabel = item.labelKey ? t(item.labelKey) : item.name;
-            const itemBadgeCount =
-              item.href === '/registrations'
-                ? pendingRegistrationCount
-                : item.href === '/messages'
-                ? totalUnreadCount
-                : 0;
-            const mobileItemAriaLabel =
-              itemBadgeCount > 0
-                ? formatBadgeAriaLabel(
-                    mobileLabel,
-                    itemBadgeCount,
-                    item.href === '/messages' ? 'unread message' : 'pending item',
-                  )
-                : undefined;
-
-            return (
-              <Link
-                key={item.name}
-                to={item.href || '#'}
-                aria-label={mobileItemAriaLabel}
-                className={`relative flex min-w-0 flex-1 flex-col items-center justify-center gap-1 px-1 py-2 text-[10px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring ${
-                  isCurrentActive
-                    ? 'text-primary font-semibold'
-                    : 'text-muted-foreground hover:text-foreground'
-                }`}
-              >
-                <div className="relative">
-                  <item.icon className="size-5" />
-                  <NotificationBadge
-                    variant="count"
-                    count={itemBadgeCount}
-                    max={9}
-                    size="sm"
-                    position="corner"
-                    ringClassName="ring-card"
-                  />
-                </div>
-                <span className="line-clamp-1 text-center">{mobileLabel}</span>
-              </Link>
-            );
-          })}
-
-          {mobileMenuItems.length > 5 && (() => {
-            const hasAlertInMore = mobileMenuItems.slice(5).some(
-              (item) =>
-                (item.href === '/registrations' && pendingRegistrationCount > 0) ||
-                (item.href === '/messages' && totalUnreadCount > 0)
-            );
-            return (
-              <DropdownMenu>
-                <DropdownMenuTrigger asChild>
-                  <button
-                    type="button"
-                    aria-label={hasAlertInMore ? t('nav.moreOptionsAlertsAria') : t('nav.moreOptionsAria')}
-                    className="relative flex min-w-0 flex-1 flex-col items-center justify-center gap-1 px-1 py-2 text-[10px] text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                return (
+                  <Link
+                    key={item.name}
+                    to={item.href || '#'}
+                    aria-label={mobileItemAriaLabel}
+                    className={`relative flex min-w-0 flex-1 flex-col items-center justify-center gap-1 px-1 py-2 text-[10px] transition-[color,transform] duration-150 ease-out active:scale-[0.97] motion-reduce:active:scale-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring ${
+                      isCurrentActive
+                        ? 'text-primary font-semibold'
+                        : 'text-muted-foreground hover:text-foreground'
+                    }`}
                   >
                     <div className="relative">
-                      <Settings className="size-5" />
+                      <item.icon className="size-5" />
                       <NotificationBadge
-                        variant="dot"
-                        show={hasAlertInMore}
+                        variant="count"
+                        count={itemBadgeCount}
+                        max={9}
+                        size="sm"
                         position="corner"
                         ringClassName="ring-card"
                       />
                     </div>
-                    <span>{t('nav.more')}</span>
-                  </button>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent align="end" side="top" className="mb-2 w-56">
-                  {mobileMenuItems.slice(5).map((item) => {
-                    const overflowLabel = item.labelKey ? t(item.labelKey) : item.name;
-                    const overflowCount =
-                      item.href === '/registrations'
-                        ? pendingRegistrationCount
-                        : item.href === '/messages'
-                        ? totalUnreadCount
-                        : 0;
-                    const overflowAriaLabel =
-                      overflowCount > 0
-                        ? formatBadgeAriaLabel(
-                            overflowLabel,
-                            overflowCount,
-                            item.href === '/messages' ? 'unread message' : 'pending item',
-                          )
-                        : undefined;
-                    return (
-                      <DropdownMenuItem key={item.name} asChild>
-                        <Link
-                          to={item.href || '#'}
-                          aria-label={overflowAriaLabel}
-                          className="flex cursor-pointer items-center justify-between gap-2"
-                        >
-                          <div className="flex items-center gap-2">
-                            <item.icon className="size-4" />
-                            {overflowLabel}
-                          </div>
-                          <NotificationBadge
-                            variant="count"
-                            count={overflowCount}
-                            position="inline"
-                            ringClassName="ring-card"
-                          />
-                        </Link>
-                      </DropdownMenuItem>
-                    );
-                  })}
-                </DropdownMenuContent>
-              </DropdownMenu>
-            );
-          })()}
-        </div>
-      </nav>
+                    <span className="line-clamp-1 text-center">{mobileLabel}</span>
+                  </Link>
+                );
+              })}
+
+              {mobileMenuItems.length > 5 && (
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <button
+                      type="button"
+                      aria-label={hasAlertInMore ? t('nav.moreOptionsAlertsAria') : t('nav.moreOptionsAria')}
+                      className={`relative flex min-w-0 flex-1 flex-col items-center justify-center gap-1 px-1 py-2 text-[10px] transition-[color,transform] duration-150 ease-out active:scale-[0.97] motion-reduce:active:scale-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring ${
+                        isOverflowActive
+                          ? 'text-primary font-semibold'
+                          : 'text-muted-foreground hover:text-foreground'
+                      }`}
+                    >
+                      <div className="relative">
+                        <Settings className="size-5" />
+                        <NotificationBadge
+                          variant="dot"
+                          show={hasAlertInMore}
+                          position="corner"
+                          ringClassName="ring-card"
+                        />
+                      </div>
+                      <span>{t('nav.more')}</span>
+                    </button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end" side="top" className="mb-2 w-56">
+                    {overflowItems.map((item) => {
+                      const overflowLabel = item.labelKey ? t(item.labelKey) : item.name;
+                      const overflowCount =
+                        item.href === '/registrations'
+                          ? pendingRegistrationCount
+                          : item.href === '/messages'
+                          ? totalUnreadCount
+                          : item.href === '/programs'
+                          ? cvTotal
+                          : item.href === '/admin/requirements'
+                          ? ocrTotal
+                          : 0;
+                      const overflowAriaLabel =
+                        overflowCount > 0
+                          ? formatBadgeAriaLabel(
+                              overflowLabel,
+                              overflowCount,
+                              item.href === '/messages'
+                                ? 'unread message'
+                                : item.href === '/programs'
+                                  ? 'attendance review'
+                                  : item.href === '/admin/requirements'
+                                    ? 'document review'
+                                    : 'pending item',
+                            )
+                          : undefined;
+                      return (
+                        <DropdownMenuItem key={item.name} asChild>
+                          <Link
+                            to={item.href || '#'}
+                            aria-label={overflowAriaLabel}
+                            className="flex cursor-pointer items-center justify-between gap-2"
+                          >
+                            <div className="flex items-center gap-2">
+                              <item.icon className="size-4" />
+                              {overflowLabel}
+                            </div>
+                            <NotificationBadge
+                              variant="count"
+                              count={overflowCount}
+                              position="inline"
+                              ringClassName="ring-card"
+                            />
+                          </Link>
+                        </DropdownMenuItem>
+                      );
+                    })}
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              )}
+            </div>
+          </nav>
+        );
+      })()}
 
       {/* Main Content */}
       <div className="lg:pl-64">
         {/* Top Bar - Height: h-16 (64px), z-index: z-30 */}
         <div className="ds-topbar sticky top-0 z-30 flex h-16 min-w-0 shrink-0 items-center gap-x-3 border-b border-border bg-card px-3 shadow-sm sm:gap-x-6 sm:px-6 lg:px-8 no-print">
-          <Button
-            variant="ghost"
-            size="icon"
-            onClick={() => setMobileDrawerOpen(true)}
-            className="lg:hidden shrink-0"
-            aria-label={t('nav.openNavMenuAria')}
-            title={t('nav.menuTitle')}
-          >
-            <Menu className="size-5" />
-          </Button>
           <div className="flex min-w-0 flex-1 gap-x-3 self-stretch lg:gap-x-6">
             <div className="flex min-w-0 flex-1 items-center">
               {title && (
@@ -840,7 +871,7 @@ export default function DashboardLayout({ children, title }: DashboardLayoutProp
         </div>
 
         {/* Page Content */}
-        <main className="min-w-0 pb-20 transition-all duration-300 md:pb-8">
+        <main className="min-w-0 pb-20 transition-all duration-300 lg:pb-8">
           <div className="ds-page px-3 py-4 sm:px-6 sm:py-6 lg:px-8">
             {children}
           </div>

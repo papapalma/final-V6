@@ -1,5 +1,5 @@
 import { Link } from 'react-router-dom';
-import { Bell, Calendar, Clock, Package } from 'lucide-react';
+import { Bell, Calendar, Clock, FileWarning, Package, ShieldAlert } from 'lucide-react';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from './ui/dialog';
 import { Badge } from './ui/badge';
 import type { InAppNotification } from '../services/notificationService';
@@ -48,6 +48,8 @@ export default function NotificationsModal({
               const isNew = unreadIds?.has(notification.id) ?? false;
               const isOverdue = notification.type === 'overdue';
               const isAttendance = notification.type === 'attendance';
+              const isReviewAlert = notification.type === 'review_alert';
+              const isUrgent = isOverdue || isAttendance || isReviewAlert;
 
               return (
                 <Link
@@ -55,20 +57,26 @@ export default function NotificationsModal({
                   to={notification.href}
                   onClick={() => onOpenChange(false)}
                   className={`flex items-start gap-3 rounded-lg border p-3 transition-colors hover:bg-muted ${
-                    isNew || isAttendance
+                    isNew || isAttendance || isReviewAlert
                       ? 'border-l-2 border-l-red-600 bg-red-50/40 dark:bg-red-950/20'
                       : ''
                   }`}
                 >
                   <div
                     className={`mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-full transition-colors ${
-                      isOverdue || isAttendance
+                      isUrgent
                         ? 'bg-red-600/15 text-red-600 dark:bg-red-500/20 dark:text-red-400'
                         : 'bg-primary/10 text-primary'
                     }`}
                   >
                     {isOverdue ? (
                       <Package className="size-4" />
+                    ) : isReviewAlert ? (
+                      notification.kind === 'ocr' ? (
+                        <FileWarning className="size-4" />
+                      ) : (
+                        <ShieldAlert className="size-4" />
+                      )
                     ) : isAttendance ? (
                       <Calendar className="size-4" />
                     ) : (
@@ -84,6 +92,23 @@ export default function NotificationsModal({
                           className="border-red-200 bg-red-100 text-red-700 dark:border-red-900/60 dark:bg-red-950/60 dark:text-red-300 text-[11px] font-semibold"
                         >
                           New
+                        </Badge>
+                      )}
+                      {isReviewAlert && (
+                        <Badge
+                          className={`border-none text-white text-[11px] font-semibold shadow-xs ${
+                            notification.severity === 'flagged'
+                              ? 'bg-red-600 hover:bg-red-700'
+                              : 'bg-amber-600 hover:bg-amber-700'
+                          }`}
+                        >
+                          {notification.kind === 'ocr'
+                            ? notification.severity === 'flagged'
+                              ? 'OCR Flagged'
+                              : 'OCR Review'
+                            : notification.severity === 'flagged'
+                              ? 'CV Flagged'
+                              : 'CV Review'}
                         </Badge>
                       )}
                       {isOverdue && (

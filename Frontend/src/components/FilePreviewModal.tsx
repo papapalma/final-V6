@@ -1,8 +1,12 @@
 import { useEffect, useState } from 'react';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from './ui/dialog';
 import { Button } from './ui/button';
-import { Download, ZoomIn, ZoomOut, RotateCw } from 'lucide-react';
+import { CheckCircle2, Download, Loader2, RotateCw, ShieldCheck, ZoomIn, ZoomOut } from 'lucide-react';
+import { toast } from 'sonner';
 import api, { apiClient, getFileUrl } from '../services/api';
+import { OcrAdvisoryBadge } from './requirements/OcrAdvisoryBadge';
+import { useReviewAlerts } from '../contexts/ReviewAlertsContext';
+import type { RequirementOcrAnalysis } from '../types/advisory';
 
 export interface FilePreviewData {
   file_id?: string;
@@ -10,6 +14,7 @@ export interface FilePreviewData {
   file_name: string;
   requirement_type: string;
   uploaded_at?: string;
+  ocr_analysis?: RequirementOcrAnalysis | null;
 }
 
 interface FilePreviewModalProps {
@@ -17,6 +22,7 @@ interface FilePreviewModalProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   traineeId?: string;
+  onOcrReviewed?: (fileId: string) => void;
 }
 
 function extractExtension(value?: string): string {
@@ -26,15 +32,28 @@ function extractExtension(value?: string): string {
   return parts.length > 1 ? parts.pop() || '' : '';
 }
 
-export default function FilePreviewModal({ file, open, onOpenChange, traineeId }: FilePreviewModalProps) {
+export default function FilePreviewModal({
+  file,
+  open,
+  onOpenChange,
+  traineeId,
+  onOcrReviewed,
+}: FilePreviewModalProps) {
+  const { resolveOcrAlert } = useReviewAlerts();
   const [scale, setScale] = useState(1);
   const [rotation, setRotation] = useState(0);
   const [isImage, setIsImage] = useState(false);
   const [isPdf, setIsPdf] = useState(false);
   const [isDownloading, setIsDownloading] = useState(false);
+  const [markingReviewed, setMarkingReviewed] = useState(false);
+  const [locallyReviewed, setLocallyReviewed] = useState(false);
   const [previewBlobUrl, setPreviewBlobUrl] = useState<string | null>(null);
   const [loadingPreview, setLoadingPreview] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setLocallyReviewed(false);
+  }, [file?.file_id, open]);
 
   useEffect(() => {
     if (!file) {
@@ -152,6 +171,31 @@ export default function FilePreviewModal({ file, open, onOpenChange, traineeId }
 
   if (!file) return null;
 
+  const isOcrReviewed = Boolean(file.ocr_analysis?.staff_review || locallyReviewed);
+  const needsOcrReview = Boolean(
+    file.file_id &&
+      file.ocr_analysis &&
+      !isOcrReviewed &&
+      (file.ocr_analysis.status === 'flagged' || file.ocr_analysis.status === 'needs_review')
+  );
+
+  const handleMarkOcrReviewed = async () => {
+    if (!file.file_id || markingReviewed) return;
+    setMarkingReviewed(true);
+    try {
+      const ok = await resolveOcrAlert(file.file_id, 'confirmed');
+      if (ok) {
+        setLocallyReviewed(true);
+        toast.success('OCR document marked as reviewed');
+        onOcrReviewed?.(file.file_id);
+      } else {
+        toast.error('Failed to mark OCR document as reviewed');
+      }
+    } finally {
+      setMarkingReviewed(false);
+    }
+  };
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-4xl max-h-[90vh] flex flex-col">
@@ -167,6 +211,17 @@ export default function FilePreviewModal({ file, open, onOpenChange, traineeId }
               <p>File: {file.file_name}</p>
               <p>Uploaded: {uploadDate}</p>
             </div>
+            {file.ocr_analysis && (
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <OcrAdvisoryBadge analysis={file.ocr_analysis} />
+                {isOcrReviewed && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 dark:border-emerald-900/60 dark:bg-emerald-950/30 py-0.5 px-2 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+                    <CheckCircle2 className="size-3" />
+                    OCR Reviewed
+                  </span>
+                )}
+              </div>
+            )}
           </div>
         </DialogHeader>
 
@@ -252,14 +307,34 @@ export default function FilePreviewModal({ file, open, onOpenChange, traineeId }
           )}
 
           {/* Action Buttons */}
-          <div className="flex gap-2 justify-end">
-            <Button variant="outline" onClick={() => onOpenChange(false)}>
-              Close
-            </Button>
-            <Button onClick={handleDownload} disabled={isDownloading} className="gap-2">
-              <Download className="size-4" />
-              {isDownloading ? 'Downloading...' : 'Download'}
-            </Button>
+          <div className="flex flex-wrap gap-2 items-center justify-between">
+            <div>
+              {needsOcrReview && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={handleMarkOcrReviewed}
+                  disabled={markingReviewed}
+                  className="gap-1.5 py-2 px-3.5 border-emerald-300 text-emerald-700 hover:bg-emerald-50 dark:border-emerald-800 dark:text-emerald-300"
+                >
+                  {markingReviewed ? (
+                    <Loader2 className="size-4 animate-spin" />
+                  ) : (
+                    <ShieldCheck className="size-4" />
+                  )}
+                  Mark OCR Reviewed
+                </Button>
+              )}
+            </div>
+            <div className="flex gap-2 justify-end">
+              <Button variant="outline" onClick={() => onOpenChange(false)}>
+                Close
+              </Button>
+              <Button onClick={handleDownload} disabled={isDownloading} className="gap-2">
+                <Download className="size-4" />
+                {isDownloading ? 'Downloading...' : 'Download'}
+              </Button>
+            </div>
           </div>
         </div>
       </DialogContent>

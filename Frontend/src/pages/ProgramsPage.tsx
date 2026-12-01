@@ -2,12 +2,14 @@ import { useState, useEffect, useRef } from 'react';
 import { useNavigate, useLocation, useSearchParams } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
 import { usePrograms } from '../contexts/ProgramsContext';
+import { useReviewAlerts } from '../contexts/ReviewAlertsContext';
 import DashboardLayout from '../components/DashboardLayout';
 import ProgramDetailsModal from '../components/ProgramDetailsModal';
 import { Button } from '../components/ui/button';
 import { Input } from '../components/ui/input';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card';
 import { Badge } from '../components/ui/badge';
+import { NotificationBadge, formatBadgeAriaLabel } from '../components/ui/notification-badge';
 import { FilterPill } from '../components/ui/filter-pill';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '../components/ui/table';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '../components/ui/alert-dialog';
@@ -71,6 +73,7 @@ const getIconComponent = (iconName: string) => {
 export default function ProgramsPage() {
   const { hasPermission, user, isAuthReady } = useAuth();
   const { programs: contextPrograms, loading: contextLoading, refetch: contextRefetch } = usePrograms();
+  const { cvByProgram } = useReviewAlerts();
   const navigate = useNavigate();  
   const [programs, setPrograms] = useState<Program[]>(contextPrograms);
   const [loading, setLoading] = useState(contextPrograms.length === 0);
@@ -431,10 +434,13 @@ export default function ProgramsPage() {
                 <TableBody>
                   {paginatedTablePrograms.map((program) => {
                     const IconComponent = getIconComponent(program.icon);
+                    const programAlertCount = cvByProgram[program.id] ?? 0;
                     return (
                       <TableRow
                         key={program.id}
-                        className="group cursor-pointer hover:bg-muted/50"
+                        className={`group cursor-pointer hover:bg-muted/50 ${
+                          programAlertCount > 0 ? 'bg-red-50/25 dark:bg-red-950/15' : ''
+                        }`}
                         onClick={() => {
                           setSelectedProgram(program);
                           setDetailsModalOpen(true);
@@ -442,24 +448,53 @@ export default function ProgramsPage() {
                       >
                         <TableCell>
                           <div className="flex items-center gap-3">
-                            {program.photoUrl && !program.photoUrl.includes('blank-thumbnail') ? (
-                              <div className="size-10 rounded-lg overflow-hidden border border-gray-200 dark:border-gray-700 bg-gray-100 dark:bg-gray-800 shrink-0">
-                                <img
-                                  src={program.photoUrl}
-                                  alt={program.name}
-                                  className="size-full object-cover"
-                                  onError={(e) => {
-                                    e.currentTarget.style.display = 'none';
-                                  }}
-                                />
+                            <div className="relative shrink-0">
+                              {program.photoUrl && !program.photoUrl.includes('blank-thumbnail') ? (
+                                <div className="size-10 rounded-lg overflow-hidden border border-gray-200 dark:border-gray-700 bg-gray-100 dark:bg-gray-800">
+                                  <img
+                                    src={program.photoUrl}
+                                    alt={program.name}
+                                    className="size-full object-cover"
+                                    onError={(e) => {
+                                      e.currentTarget.style.display = 'none';
+                                    }}
+                                  />
+                                </div>
+                              ) : (
+                                <div className="flex size-10 items-center justify-center rounded-lg bg-primary/10">
+                                  <IconComponent className="size-5 text-primary" />
+                                </div>
+                              )}
+                              <NotificationBadge
+                                variant="count"
+                                count={programAlertCount}
+                                size="sm"
+                                position="corner"
+                                ringClassName="ring-card"
+                              />
+                            </div>
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <p>{program.name}</p>
+                                {programAlertCount > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      navigate(`/programs/${program.id}/attendance?filter=review&tab=records`);
+                                    }}
+                                    aria-label={formatBadgeAriaLabel(
+                                      `Review CV alerts for ${program.name}`,
+                                      programAlertCount,
+                                      'attendance review',
+                                      'attendance reviews'
+                                    )}
+                                    className="inline-flex items-center gap-1 rounded-full bg-red-600 py-0.5 px-2 text-[11px] font-semibold text-white hover:bg-red-700 transition-colors cursor-pointer"
+                                  >
+                                    <span>{programAlertCount > 99 ? '99+' : programAlertCount} CV Review</span>
+                                  </button>
+                                )}
                               </div>
-                            ) : (
-                              <div className="flex size-10 items-center justify-center rounded-lg bg-primary/10 shrink-0">
-                                <IconComponent className="size-5 text-primary" />
-                              </div>
-                            )}
-                            <div>
-                              <p>{program.name}</p>
                               <p className="text-sm text-muted-foreground truncate max-w-md">
                                 {program.description}
                               </p>
@@ -555,10 +590,15 @@ export default function ProgramsPage() {
           <div className={`${viewMode === 'grid' ? 'grid' : 'grid sm:hidden'} gap-3 sm:gap-4 md:gap-6 grid-cols-1 sm:grid-cols-2 lg:grid-cols-3`}>
             {filteredPrograms.map((program) => {
               const IconComponent = getIconComponent(program.icon);
+              const programAlertCount = cvByProgram[program.id] ?? 0;
               return (
                 <Card
                   key={program.id}
-                  className="group hover:shadow-md transition-all cursor-pointer overflow-hidden flex flex-col border border-border/70 hover:border-border"
+                  className={`group relative hover:shadow-md transition-all cursor-pointer overflow-visible flex flex-col border ${
+                    programAlertCount > 0
+                      ? 'border-red-300 bg-red-50/20 hover:border-red-400 dark:border-red-900/70 dark:bg-red-950/15'
+                      : 'border-border/70 hover:border-border'
+                  }`}
                   onClick={() => {
                     setSelectedProgram(program);
                     setDetailsModalOpen(true);
@@ -566,20 +606,34 @@ export default function ProgramsPage() {
                 >
                   <CardHeader className="p-4 pb-2">
                     <div className="flex items-start gap-3">
-                      {/* Compact 44px Avatar / Icon */}
-                      <div className="size-11 rounded-xl overflow-hidden bg-primary/10 group-hover:bg-primary/15 transition-colors shrink-0 flex items-center justify-center border border-primary/10">
-                        {program.photoUrl && !program.photoUrl.includes('blank-thumbnail') ? (
-                          <img
-                            src={program.photoUrl}
-                            alt={program.name}
-                            className="size-full object-cover"
-                            onError={(e) => {
-                              e.currentTarget.style.display = 'none';
-                            }}
-                          />
-                        ) : (
-                          <IconComponent className="size-5 text-primary" />
-                        )}
+                      {/* Compact 44px Avatar / Icon with top-right CV alert count */}
+                      <div className="relative shrink-0">
+                        <div className="size-11 rounded-xl overflow-hidden bg-primary/10 group-hover:bg-primary/15 transition-colors flex items-center justify-center border border-primary/10">
+                          {program.photoUrl && !program.photoUrl.includes('blank-thumbnail') ? (
+                            <img
+                              src={program.photoUrl}
+                              alt={program.name}
+                              className="size-full object-cover"
+                              onError={(e) => {
+                                e.currentTarget.style.display = 'none';
+                              }}
+                            />
+                          ) : (
+                            <IconComponent className="size-5 text-primary" />
+                          )}
+                        </div>
+                        <NotificationBadge
+                          variant="count"
+                          count={programAlertCount}
+                          size="sm"
+                          position="corner"
+                          ringClassName="ring-card"
+                          ariaLabel={
+                            programAlertCount > 0
+                              ? formatBadgeAriaLabel(program.name, programAlertCount, 'CV attendance review', 'CV attendance reviews')
+                              : undefined
+                          }
+                        />
                       </div>
 
                       {/* Title & Badges */}
@@ -630,6 +684,24 @@ export default function ProgramsPage() {
                             <Badge variant="outline" className="text-[11px] px-1.5 py-0 font-normal">
                               {program.duration}
                             </Badge>
+                          )}
+                          {programAlertCount > 0 && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                navigate(`/programs/${program.id}/attendance?filter=review&tab=records`);
+                              }}
+                              aria-label={formatBadgeAriaLabel(
+                                `Open CV attendance reviews for ${program.name}`,
+                                programAlertCount,
+                                'attendance review',
+                                'attendance reviews'
+                              )}
+                              className="inline-flex items-center gap-1 rounded-full bg-red-600 py-0.5 px-2 text-[11px] font-semibold text-white hover:bg-red-700 transition-colors cursor-pointer"
+                            >
+                              <span>{programAlertCount > 99 ? '99+' : programAlertCount} CV Review</span>
+                            </button>
                           )}
                         </div>
                       </div>
