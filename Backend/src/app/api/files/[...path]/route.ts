@@ -34,6 +34,8 @@ import { withErrorHandler } from '@/middleware/errorHandler';
 import { forbiddenResponse, notFoundResponse } from '@/utils/responses';
 import { logger } from '@/utils/logger';
 import { maybeDecrypt } from '@/lib/fileEncryption';
+import { supabaseAdmin } from '@/lib/supabase-admin';
+import { MessengerService, MessengerError } from '@/services/messengerService';
 
 // ---------------------------------------------------------------------------
 // MIME type map
@@ -93,11 +95,13 @@ const isPublicCMSAsset = rest[0] === 'images' && rest[1] === 'cms';
     const isPublicTraineeAsset = rest[0] === 'images' && rest[1] === 'trainees';
     const isPublicItemAsset = rest[0] === 'images' && rest[1] === 'items';
     const isPublicAsset = isPublicCMSAsset || isPublicProgramAsset || isPublicTraineeAsset || isPublicItemAsset;
+    const isMessengerAsset = rest[0] === 'messenger';
 
     // ── 3. Auth (skip for public assets, require for tenant-scoped assets) ────────────────────────────────
 
 let userTenantId: string | undefined;
     let userId: string | undefined;
+    let userRole: string | undefined;
     let isSuperAdmin = false;
 
     if (!isPublicAsset) { 
@@ -109,9 +113,11 @@ let userTenantId: string | undefined;
         }
         userTenantId = authResult.user.tenantId;
         userId = authResult.user.userId;
+        userRole = authResult.user.role;
         isSuperAdmin = authResult.user.role === 'super_admin';
       } else {
         ({ tenantId: userTenantId, userId, isSuperAdmin } = ctxResult.context);
+        userRole = String(ctxResult.context.role);
       }
     }
 
@@ -120,13 +126,18 @@ let userTenantId: string | undefined;
 
     // ── 5. Tenant isolation check (Req 15.3, 15.4) ───────────────────────────
     // Skip check for public assets (CMS/programs) - they are discoverable by design
-    // For private assets (trainees, items), require matching tenant_id or super admin
+    // For private assets (messenger, attendance, documents), require matching tenant_id or super admin
+    // Note: Messenger files are NEVER accessible to Super Admin and strictly require conversation participation.
 
 const filePath = `/uploads/${fileTenantId}/${rest.join('/')}`;
 
-    if (!isPublicAsset && !isSuperAdmin && userTenantId) {
-      // User must be from the same tenant OR be a super admin
-      if (fileTenantId.toLowerCase() !== userTenantId.toLowerCase()) {
+    if (isMessengerAsset && isSuperAdmin) {
+      return forbiddenResponse('Messenger files are not accessible to Super Admin accounts');
+    }
+
+    if (!isPublicAsset && !isSuperAdmin) {
+      // User must be from the same tenant (fail closed if userTenantId missing)
+      if (!userTenantId || fileTenantId.toLowerCase() !== userTenantId.toLowerCase()) {
         // Log the cross-tenant access attempt (Req 15.7)
         logger.warn('[FILE_ACCESS] Cross-tenant access attempt blocked', { 
           userId,
@@ -136,6 +147,38 @@ const filePath = `/uploads/${fileTenantId}/${rest.join('/')}`;
           timestamp: new Date().toISOString(), 
         });
         return forbiddenResponse('You do not have permission to access this file'); 
+      }
+    }
+
+    if (isMessengerAsset) {
+      if (rest.length !== 2 || !rest[1] || rest[1].includes('..')) {
+        return notFoundResponse('File not found');
+      }
+      const { data: messageRow } = await supabaseAdmin
+        .from('messages')
+        .select('conversation_id')
+        .eq('attachment_url', filePath)
+        .eq('is_deleted', false)
+        .maybeSingle();
+
+      if (!messageRow?.conversation_id) {
+        return notFoundResponse('File not found');
+      }
+
+      try {
+        await MessengerService.assertConversationAccess(
+          messageRow.conversation_id,
+          userId!,
+          userTenantId!,
+          userRole
+        );
+      } catch (err) {
+        if (err instanceof MessengerError) {
+          return err.statusCode === 404
+            ? notFoundResponse(err.message)
+            : forbiddenResponse(err.message);
+        }
+        throw err;
       }
     }
 
@@ -237,11 +280,9 @@ if (!absolutePath.startsWith(UPLOAD_BASE_DIR)) { logger.warn('[FILE_ACCESS] Path
       }
     }
 
-    // ── 7b. Task 10.4: Decrypt selfie images if encrypted ────────────────────
-    // Selfies stored in /uploads/{tenant_id}/images/attendance/ are encrypted
-    // if FILE_ENCRYPTION_ENABLED is true. Decrypt them on retrieval.
+    // ── 7b. Task 10.4: Decrypt private files if encrypted ─────────────────────
     const isAttendanceSelfie = rest[0] === 'images' && rest[1] === 'attendance';
-    if (isAttendanceSelfie && !isFallback) {
+    if ((isAttendanceSelfie || isMessengerAsset) && !isFallback) {
       fileBuffer = maybeDecrypt(fileBuffer);
     }
 
@@ -275,12 +316,18 @@ if (!absolutePath.startsWith(UPLOAD_BASE_DIR)) { logger.warn('[FILE_ACCESS] Path
       });
     }
 
+    const disposition =
+      isMessengerAsset && !servedMimeType.startsWith('image/')
+        ? `attachment; filename="${servedFilename}"`
+        : `inline; filename="${servedFilename}"`;
+
     return new NextResponse(new Uint8Array(fileBuffer), {
       status: 200,
       headers: {
         'Content-Type': servedMimeType,
         'Content-Length': String(fileBuffer.length),
-        'Content-Disposition': `inline; filename="${servedFilename}"`,
+        'Content-Disposition': disposition,
+        'X-Content-Type-Options': 'nosniff',
         'Cache-Control': cacheControl,
         'ETag': etag,
         ...(isFallback ? { 'X-Fallback-Image': 'true' } : {}),

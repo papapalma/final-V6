@@ -46,6 +46,8 @@ const mockMessengerState: any = {
   refreshConversations: vi.fn().mockResolvedValue(undefined),
   startDMWithUser: vi.fn(),
   markConversationReadLocally: vi.fn(),
+  markConversationRead: vi.fn().mockResolvedValue(undefined),
+  readReceiptVersion: 0,
   activeMessages: [],
   setActiveMessages: vi.fn(),
   syncNonce: 0,
@@ -136,10 +138,14 @@ describe('messengerApi single-unwrap contract (ApiService regression)', () => {
     expect(await messengerApi.unsendMessage('conv-new-1', 'msg-1')).toBe(true);
   });
 
-  it('maps tenant upload paths to /files/{tenantId}/... for authenticated attachment fetches', () => {
+  it('maps private and legacy tenant upload paths for authenticated attachment fetches', () => {
     const tid = '194876de-a68c-4d33-8f80-c0978e5d44b3';
+    const cid = '294876de-a68c-4d33-8f80-c0978e5d44b4';
     expect(resolveAttachmentApiPath(`/uploads/${tid}/messenger/photo.png`)).toBe(
       `/files/${tid}/messenger/photo.png`
+    );
+    expect(resolveAttachmentApiPath(`/api/messages/${cid}/attachments/1732-abc.png`)).toBe(
+      `/messages/${cid}/attachments/1732-abc.png`
     );
   });
 });
@@ -175,17 +181,121 @@ describe('MessageInput 0ms non-blocking rapid-fire composer', () => {
   });
 });
 
-describe('MessengerProvider FIFO send queue & inline Retry', () => {
+describe('MessengerProvider FIFO send queue, single-use SSE tickets & Super Admin exclusion', () => {
+  let capturedEventSourceUrls: string[] = [];
+  let capturedListeners: Record<string, (e: { data: string }) => void> = {};
+
   beforeEach(() => {
     useRealMessengerContext = true;
     vi.clearAllMocks();
+    capturedEventSourceUrls = [];
+    capturedListeners = {};
     mockAuthState.user = { id: 'admin-1', name: 'Local Admin', email: 'admin@bmdc.ph', role: 'local_admin' };
-    // Mock EventSource cleanly in jsdom
+    // Mock EventSource cleanly in jsdom and capture stream URL + listeners
     (globalThis as any).EventSource = class {
-      addEventListener = vi.fn();
+      constructor(url: string) {
+        capturedEventSourceUrls.push(url);
+      }
+      addEventListener = vi.fn((event: string, cb: (e: { data: string }) => void) => {
+        capturedListeners[event] = cb;
+      });
       close = vi.fn();
       onerror = null;
     };
+  });
+
+  it('completely disables Messenger API calls and SSE stream for super_admin', async () => {
+    mockAuthState.user = { id: 'sa-1', name: 'Super Admin', email: 'super@platform.ph', role: 'super_admin' };
+
+    render(
+      <MessengerProvider>
+        <div>Super Admin Workspace</div>
+      </MessengerProvider>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Super Admin Workspace')).toBeDefined();
+    });
+    expect(mockApiGet).not.toHaveBeenCalled();
+    expect(mockApiPost).not.toHaveBeenCalled();
+    expect(capturedEventSourceUrls).toHaveLength(0);
+  });
+
+  it('connects SSE via single-use ticket (never raw ?token=) and updates participant lastReadAt live on conversation_read', async () => {
+    mockApiGet.mockResolvedValueOnce({
+      success: true,
+      data: [
+        {
+          id: 'dm-seen',
+          type: 'direct',
+          title: 'Juan Dela Cruz',
+          lastMessageAt: '2026-12-01T10:00:00.000Z',
+          unreadCount: 0,
+          latestMessage: {
+            id: 'm-1',
+            senderId: 'admin-1',
+            senderName: 'Local Admin',
+            content: 'Hi Juan',
+            createdAt: '2026-12-01T10:00:00.000Z',
+          },
+          participants: [
+            { id: 'admin-1', name: 'Local Admin', email: 'admin@bmdc.ph', role: 'local_admin' },
+            {
+              id: 't-1',
+              name: 'Juan Dela Cruz',
+              email: 'juan@trainee.ph',
+              role: 'trainee',
+              joinedAt: '2026-11-01T08:00:00.000Z',
+              lastReadAt: '2026-12-01T09:00:00.000Z',
+            },
+          ],
+          otherUser: {
+            id: 't-1',
+            name: 'Juan Dela Cruz',
+            email: 'juan@trainee.ph',
+            role: 'trainee',
+            joinedAt: '2026-11-01T08:00:00.000Z',
+            lastReadAt: '2026-12-01T09:00:00.000Z',
+          },
+        },
+      ],
+    });
+    mockApiPost.mockResolvedValueOnce({
+      success: true,
+      data: { ticket: 'a'.repeat(48), expiresInMs: 30000 },
+    });
+
+    let ctxRef!: ReturnType<typeof useMessenger>;
+    function SeenHarness() {
+      ctxRef = useMessenger();
+      return <div data-testid="read-at">{ctxRef.conversations[0]?.otherUser?.lastReadAt || ''}</div>;
+    }
+
+    render(
+      <MessengerProvider>
+        <SeenHarness />
+      </MessengerProvider>
+    );
+
+    await waitFor(() => {
+      expect(capturedEventSourceUrls).toHaveLength(1);
+    });
+    expect(capturedEventSourceUrls[0]).toContain('?ticket=');
+    expect(capturedEventSourceUrls[0]).not.toContain('token=');
+
+    act(() => {
+      capturedListeners['conversation_read']?.({
+        data: JSON.stringify({
+          conversationId: 'dm-seen',
+          userId: 't-1',
+          lastReadAt: '2026-12-01T10:05:00.000Z',
+        }),
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('read-at').textContent).toBe('2026-12-01T10:05:00.000Z');
+    });
   });
 
   it('dispatches rapid-fire sends strictly FIFO per conversation, preserves clientKey on reconcile, and supports Retry on failure', async () => {
@@ -206,21 +316,24 @@ describe('MessengerProvider FIFO send queue & inline Retry', () => {
 
     let resolveFirst!: (val: any) => void;
     let rejectSecond!: (err: any) => void;
+    let sendCallCount = 0;
 
-    mockApiPost
-      .mockImplementationOnce(
-        () =>
-          new Promise((res) => {
-            resolveFirst = res;
-          })
-      )
-      .mockImplementationOnce(
-        () =>
-          new Promise((_res, rej) => {
-            rejectSecond = rej;
-          })
-      )
-      .mockResolvedValueOnce({
+    mockApiPost.mockImplementation((url: string) => {
+      if (url === '/messages/stream/ticket') {
+        return Promise.resolve({ success: true, data: { ticket: 'b'.repeat(48) } });
+      }
+      sendCallCount += 1;
+      if (sendCallCount === 1) {
+        return new Promise((res) => {
+          resolveFirst = res;
+        });
+      }
+      if (sendCallCount === 2) {
+        return new Promise((_res, rej) => {
+          rejectSecond = rej;
+        });
+      }
+      return Promise.resolve({
         success: true,
         data: {
           id: 'db-msg-2',
@@ -233,6 +346,7 @@ describe('MessengerProvider FIFO send queue & inline Retry', () => {
           createdAt: '2026-11-23T10:02:00Z',
         },
       });
+    });
 
     let ctxRef!: ReturnType<typeof useMessenger>;
     function Harness() {
@@ -280,11 +394,12 @@ describe('MessengerProvider FIFO send queue & inline Retry', () => {
     expect(secondEl.getAttribute('data-status')).toBe('sending');
 
     await waitFor(() => {
-      expect(mockApiPost).toHaveBeenCalledTimes(1);
-      expect(mockApiPost).toHaveBeenCalledWith('/messages/dm-fifo', {
-        content: 'First',
-        attachment: undefined,
-      });
+      const sendCalls = mockApiPost.mock.calls.filter(([url]) => url === '/messages/dm-fifo');
+      expect(sendCalls).toHaveLength(1);
+      expect(sendCalls[0]).toEqual([
+        '/messages/dm-fifo',
+        { content: 'First', attachment: undefined },
+      ]);
     });
 
     // Resolve First -> Second POST now dispatches; First keeps exact same clientKey (no re-mount!)
@@ -308,7 +423,8 @@ describe('MessengerProvider FIFO send queue & inline Retry', () => {
       expect(screen.getByTestId('msg-First').getAttribute('data-status')).toBe('sent');
       expect(screen.getByTestId('msg-First').getAttribute('data-id')).toBe('db-msg-1');
       expect(screen.getByTestId('msg-First').getAttribute('data-key')).toBe(initialFirstKey);
-      expect(mockApiPost).toHaveBeenCalledTimes(2);
+      const sendCalls = mockApiPost.mock.calls.filter(([url]) => url === '/messages/dm-fifo');
+      expect(sendCalls).toHaveLength(2);
     });
 
     // Reject Second -> marks failed inline, then retryMessage succeeds
@@ -483,6 +599,79 @@ describe('ChatThread role-scoped Program GC members & smart sticky-bottom', () =
     fireEvent.click(screen.getByRole('button', { name: /send message/i }));
 
     expect(mockMessengerState.sendMessage).toHaveBeenCalledWith('dm-1', 'Quick reply', undefined);
+  });
+
+  it('renders Seen receipt in 1-on-1 DM and clickable Seen by modal in Program GC (excluding auto-joined unread members)', async () => {
+    mockAuthState.user = { id: 'admin-1', name: 'Local Admin', email: 'admin@bmdc.ph', role: 'local_admin' };
+    mockMessengerState.activeMessages = [
+      {
+        id: 'm-out-1',
+        clientKey: 'm-out-1',
+        conversationId: 'gc-seen',
+        senderId: 'admin-1',
+        senderName: 'Local Admin',
+        senderRole: 'local_admin',
+        content: 'Class starts at 8 AM',
+        isDeleted: false,
+        status: 'sent',
+        createdAt: '2026-12-01T08:00:00.000Z',
+      },
+    ];
+    mockApiGet.mockResolvedValueOnce({
+      success: true,
+      data: {
+        conversation: {
+          id: 'gc-seen',
+          type: 'program_group',
+          title: 'Welding NC II (Program GC)',
+          lastMessageAt: '2026-12-01T08:00:00.000Z',
+          unreadCount: 0,
+          latestMessage: null,
+          participants: [
+            { id: 'admin-1', name: 'Local Admin', email: 'admin@bmdc.ph', role: 'local_admin' },
+            {
+              id: 't-reader',
+              name: 'Juan Dela Cruz',
+              email: 'juan@trainee.ph',
+              role: 'trainee',
+              joinedAt: '2026-11-01T08:00:00.000Z',
+              lastReadAt: '2026-12-01T08:05:00.000Z',
+            },
+            {
+              // Newly auto-joined AFTER message was sent without opening chat -> must NOT count as seen!
+              id: 't-new-join',
+              name: 'Late Joiner',
+              email: 'late@trainee.ph',
+              role: 'trainee',
+              joinedAt: '2026-12-01T09:00:00.000Z',
+              lastReadAt: '2026-12-01T09:00:00.200Z',
+            },
+            {
+              // Defensively ensure super_admin is never shown even if present in legacy payload
+              id: 'sa-1',
+              name: 'Super Admin',
+              email: 'super@platform.ph',
+              role: 'super_admin',
+              lastReadAt: '2026-12-01T08:10:00.000Z',
+            },
+          ],
+        },
+        messages: mockMessengerState.activeMessages,
+      },
+    });
+
+    render(<ChatThread conversationId="gc-seen" />);
+
+    const seenByBtn = await screen.findByRole('button', { name: /seen by 1 person/i });
+    expect(seenByBtn).toBeDefined();
+    expect(screen.getByLabelText('Seen')).toBeDefined();
+
+    fireEvent.click(seenByBtn);
+    await waitFor(() => {
+      expect(screen.getByText('Juan Dela Cruz')).toBeDefined();
+      expect(screen.queryByText('Late Joiner')).toBeNull();
+      expect(screen.queryByText('Super Admin')).toBeNull();
+    });
   });
 });
 

@@ -11,6 +11,7 @@ import {
   getDeviceIdentifier,
   getBrowserName,
   showLocalAttendanceReminder,
+  unsubscribeFromPushNotifications,
 } from '../utils/pushSubscription';
 
 /**
@@ -270,5 +271,38 @@ describe('Local Attendance Reminder Deduplication', () => {
     expect(first).toBe(true);
     expect(second).toBe(false);
     expect(notifSpy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('Logout Push Cleanup Without Active Service Worker', () => {
+  it('resolves immediately when no service worker is registered (never hangs on navigator.serviceWorker.ready)', async () => {
+    const origSW = (navigator as any).serviceWorker;
+    const origPushManager = (window as any).PushManager;
+    const origNotif = (window as any).Notification;
+
+    Object.defineProperty(window, 'PushManager', { configurable: true, value: {} });
+    Object.defineProperty(window, 'Notification', {
+      configurable: true,
+      value: { permission: 'default' },
+    });
+    Object.defineProperty(navigator, 'serviceWorker', {
+      configurable: true,
+      value: {
+        // Exact Vite dev behavior: no registration, and `.ready` never settles
+        getRegistration: vi.fn().mockResolvedValue(undefined),
+        ready: new Promise(() => {}),
+      },
+    });
+
+    try {
+      const start = Date.now();
+      const result = await unsubscribeFromPushNotifications();
+      expect(result).toBe(false);
+      expect(Date.now() - start).toBeLessThan(500);
+    } finally {
+      Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: origSW });
+      Object.defineProperty(window, 'PushManager', { configurable: true, value: origPushManager });
+      Object.defineProperty(window, 'Notification', { configurable: true, value: origNotif });
+    }
   });
 });

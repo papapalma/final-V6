@@ -237,7 +237,7 @@ export async function notifyEnrollmentConfirmation(params: {
         title: 'Enrollment Confirmed',
         body: `You have been enrolled in ${params.programName} starting ${params.startDate}`,
         tag: 'enrollment',
-        url: '/trainee-dashboard',
+        url: '/trainee/dashboard',
         data: {
           type: 'enrollment',
           programName: params.programName,
@@ -329,7 +329,7 @@ export async function notifyScheduleChange(params: {
           title: 'Schedule Change',
           body: `${params.programName}: ${params.changeDescription}`,
           tag: 'schedule-change',
-          url: '/trainee-dashboard',
+          url: '/trainee/dashboard',
           data: {
             type: 'schedule-change',
             programName: params.programName,
@@ -418,7 +418,7 @@ export async function notifyTrainingReminder(params: {
         title: 'Training Reminder',
         body: `${params.programName} starts ${params.sessionDate} at ${params.sessionTime}${params.location ? ` at ${params.location}` : ''}`,
         tag: 'training-reminder',
-        url: '/trainee-dashboard',
+        url: '/trainee/dashboard',
         data: {
           type: 'training-reminder',
           programName: params.programName,

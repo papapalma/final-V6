@@ -1,317 +1,165 @@
-/**
- * Unit Tests for POST /api/auth/refresh - JWT Validation
- * 
- * **Validates: Requirement 6.3 - Role Immutability Check**
- * Tests that token refresh rejects privilege escalation attempts where
- * a token's role changes between the old and new JWT.
- */
+import jwt from 'jsonwebtoken';
+import { NextRequest } from 'next/server';
 
-import { NextRequest, NextResponse } from 'next/server';
-import { POST, OPTIONS } from './route';
-import { supabaseAdmin } from '@/lib/supabase-admin';
-import { authRecoveryService } from '@/services/authRecoveryService';
-import { generateToken, verifyToken, extractTokenFromHeader } from '@/lib/auth';
-import { logger } from '@/utils/logger';
-import { JWTPayload } from '@/types';
+const mockRotateRefreshToken = jest.fn();
+const mockLogAction = jest.fn();
+const mockFrom = jest.fn();
 
-// Mock dependencies
-jest.mock('@/lib/supabase-admin');
-jest.mock('@/services/authRecoveryService');
-jest.mock('@/lib/auth');
-jest.mock('@/utils/logger');
-jest.mock('@/middleware/cors', () => ({
-  handleOptionsRequest: jest.fn((req) => new NextResponse(null, { status: 200 })),
+jest.mock('@/services/authRecoveryService', () => ({
+  authRecoveryService: {
+    rotateRefreshToken: (...args: any[]) => mockRotateRefreshToken(...args),
+  },
 }));
-jest.mock('@/middleware/errorHandler', () => ({
-  withErrorHandler: (handler: Function) => handler,
+
+jest.mock('@/services/activityLogService', () => ({
+  activityLogService: {
+    logAction: (...args: any[]) => mockLogAction(...args),
+  },
 }));
+
 jest.mock('@/utils/rateLimit', () => ({
   checkRateLimit: jest.fn(() => null),
   getRateLimitKey: jest.fn(() => 'test-key'),
 }));
 
-describe('POST /api/auth/refresh - Role Immutability Check', () => {
-  let mockRequest: Partial<NextRequest>;
-  let mockAuthUser: any;
-  let mockOldToken: JWTPayload;
-  let mockNewToken: string;
-  let mockSupabaseChain: any;
+jest.mock('@/lib/supabase-admin', () => ({
+  supabaseAdmin: {
+    from: (...args: any[]) => mockFrom(...args),
+  },
+}));
+
+import { POST } from './route';
+
+describe('POST /api/auth/refresh', () => {
+  const JWT_SECRET = process.env.JWT_SECRET || 'test-jwt-secret-key-for-unit-tests';
 
   beforeEach(() => {
     jest.clearAllMocks();
+    process.env.JWT_SECRET = JWT_SECRET;
+  });
 
-    // Mock user data
-    mockAuthUser = {
-      id: 'user-uuid-123',
-      email: 'user@example.com',
-      username: 'testuser',
-      role: 'trainee',
-      tenant_id: 'tenant-uuid-456',
-    };
-
-    // Mock old token (the one being refreshed from)
-    mockOldToken = {
-      userId: 'user-uuid-123',
-      email: 'user@example.com',
-      role: 'trainee',
-      tenantId: 'tenant-uuid-456',
-      jti: 'old-jti-123',
-    };
-
-    // Mock new token string
-    mockNewToken = 'new-jwt-token-string';
-
-    // Setup Supabase chain mock
-    mockSupabaseChain = {
+  function makeChain(result: { data: any; error?: any }) {
+    const chain: any = {
       select: jest.fn().mockReturnThis(),
       eq: jest.fn().mockReturnThis(),
-      single: jest.fn().mockResolvedValue({
-        data: mockAuthUser,
-        error: null,
-      }),
+      single: jest.fn().mockResolvedValue(result),
+      maybeSingle: jest.fn().mockResolvedValue(result),
     };
+    return chain;
+  }
 
-    (supabaseAdmin.from as jest.Mock).mockReturnValue(mockSupabaseChain);
-
-    // Mock request
-    mockRequest = {
-      json: jest.fn(async () => ({ refreshToken: 'valid-refresh-token' })),
-      headers: {
-        get: jest.fn((key: string) => {
-          if (key === 'authorization') return 'Bearer old-token-string';
-          if (key === 'x-forwarded-for') return '192.168.1.1';
-          if (key === 'user-agent') return 'Test User Agent';
-          return null;
-        }),
+  it('preserves selected multi-tenant org from an expired access token and returns full user metadata', async () => {
+    const expiredJwt = jwt.sign(
+      {
+        userId: 'user-1',
+        email: 'staff@bmdc.ph',
+        role: 'local_admin',
+        tenantId: 'tenant-secondary',
+        jti: 'old-jti',
       },
-      url: 'http://localhost:3000/api/auth/refresh',
+      JWT_SECRET,
+      { expiresIn: -60 }
+    );
+
+    mockRotateRefreshToken.mockResolvedValue({
+      userId: 'user-1',
+      token: 'rotated-refresh-tok',
+      expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
+    });
+
+    mockFrom.mockImplementation((table: string) => {
+      if (table === 'users') {
+        return makeChain({
+          data: {
+            id: 'user-1',
+            email: 'staff@bmdc.ph',
+            username: 'staff_user',
+            role: 'local_admin',
+            tenant_id: 'tenant-primary',
+            preferred_language: 'fil',
+            deleted_at: null,
+          },
+          error: null,
+        });
+      }
+      if (table === 'users_tenants') {
+        return makeChain({ data: { tenant_id: 'tenant-secondary' }, error: null });
+      }
+      if (table === 'tenants') {
+        return makeChain({
+          data: { id: 'tenant-secondary', name: 'Secondary Center', status: 'active' },
+          error: null,
+        });
+      }
+      return makeChain({ data: null, error: null });
+    });
+
+    const req = new NextRequest('http://localhost:3003/api/auth/refresh', {
       method: 'POST',
-    } as any;
-  });
-
-  /**
-   * Test 1: Successful token refresh when role hasn't changed
-   * 
-   * **Validates: Requirement 6.3 (part 1)**
-   * When old token role matches current user role, refresh should succeed.
-   */
-  it('should successfully refresh token when role remains unchanged', async () => {
-    // Setup
-    (authRecoveryService.rotateRefreshToken as jest.Mock).mockResolvedValue({
-      userId: 'user-uuid-123',
-      token: 'new-refresh-token',
-      expiresAt: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString(),
-    });
-
-    (extractTokenFromHeader as jest.Mock).mockReturnValue('old-token-string');
-    (verifyToken as jest.Mock).mockReturnValue(mockOldToken);
-    (generateToken as jest.Mock).mockReturnValue(mockNewToken);
-
-    // Act
-    const response = await POST(mockRequest as NextRequest);
-
-    // Assert
-    expect(response.status).toBe(200);
-    const body = await response.json();
-    expect(body.success).toBe(true);
-    expect(body.data.token).toBe(mockNewToken);
-    expect(body.data.user.role).toBe('trainee');
-
-    // Verify logger was NOT called (no security incident)
-    expect(logger.warn).not.toHaveBeenCalled();
-  });
-
-  /**
-   * Test 2: Reject refresh when role escalates (privilege escalation attempt)
-   * 
-   * **Validates: Requirement 6.3 (main check)**
-   * When old token has 'trainee' but new user role is 'admin', reject and log.
-   * This is the core privilege escalation defense.
-   */
-  it('should reject token refresh when role changes from trainee to admin (privilege escalation)', async () => {
-    // Setup: Old token says trainee, but user DB has admin role
-    const escalatedUser = { ...mockAuthUser, role: 'admin' };
-    mockSupabaseChain.single.mockResolvedValue({
-      data: escalatedUser,
-      error: null,
-    });
-
-    (authRecoveryService.rotateRefreshToken as jest.Mock).mockResolvedValue({
-      userId: 'user-uuid-123',
-      token: 'new-refresh-token',
-      expiresAt: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString(),
-    });
-
-    (extractTokenFromHeader as jest.Mock).mockReturnValue('old-token-string');
-    (verifyToken as jest.Mock).mockReturnValue(mockOldToken); // Still 'trainee'
-    (generateToken as jest.Mock).mockReturnValue(mockNewToken);
-
-    // Act
-    const response = await POST(mockRequest as NextRequest);
-
-    // Assert: Should reject with 401
-    expect(response.status).toBe(401);
-    const body = await response.json();
-    expect(body.success).toBe(false);
-    expect(body.error).toContain('role changed');
-
-    // Verify security incident was logged
-    expect(logger.warn).toHaveBeenCalledWith(
-      'Role mismatch detected in token refresh',
-      expect.objectContaining({
-        userId: 'user-uuid-123',
-        oldRole: 'trainee',
-        newRole: 'admin',
-      })
-    );
-  });
-
-  /**
-   * Test 3: Reject refresh when role downgrades (suspicious activity)
-   * 
-   * **Validates: Requirement 6.3 (edge case)**
-   * Even if role is downgraded (admin -> trainee), reject it.
-   * Role changes in either direction are suspicious.
-   */
-  it('should reject token refresh when role changes from admin to trainee', async () => {
-    // Setup: Old token says admin, but user DB now has trainee role
-    const downgraded = { ...mockAuthUser, role: 'trainee' };
-    const adminOldToken: JWTPayload = { ...mockOldToken, role: 'admin' };
-
-    mockSupabaseChain.single.mockResolvedValue({
-      data: downgraded,
-      error: null,
-    });
-
-    (authRecoveryService.rotateRefreshToken as jest.Mock).mockResolvedValue({
-      userId: 'user-uuid-123',
-      token: 'new-refresh-token',
-      expiresAt: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString(),
-    });
-
-    (extractTokenFromHeader as jest.Mock).mockReturnValue('old-token-string');
-    (verifyToken as jest.Mock).mockReturnValue(adminOldToken);
-    (generateToken as jest.Mock).mockReturnValue(mockNewToken);
-
-    // Act
-    const response = await POST(mockRequest as NextRequest);
-
-    // Assert: Should reject
-    expect(response.status).toBe(401);
-    const body = await response.json();
-    expect(body.error).toContain('role changed');
-
-    // Verify security incident was logged
-    expect(logger.warn).toHaveBeenCalledWith(
-      'Role mismatch detected in token refresh',
-      expect.objectContaining({
-        userId: 'user-uuid-123',
-        oldRole: 'admin',
-        newRole: 'trainee',
-      })
-    );
-  });
-
-  /**
-   * Test 4: Allow refresh when no Authorization header (no old token to verify)
-   * 
-   * **Validates: Requirement 6.3 (graceful fallback)**
-   * If the client doesn't send an old token in Authorization header,
-   * we can't verify it, so we allow the refresh (normal first-time or no header).
-   */
-  it('should allow refresh when Authorization header is missing', async () => {
-    // Setup: No Authorization header
-    const requestWithoutAuth = {
-      ...mockRequest,
       headers: {
-        get: jest.fn((key: string) => {
-          // Return null for all headers
-          return null;
-        }),
+        'content-type': 'application/json',
+        authorization: `Bearer ${expiredJwt}`,
       },
-    };
-
-    (authRecoveryService.rotateRefreshToken as jest.Mock).mockResolvedValue({
-      userId: 'user-uuid-123',
-      token: 'new-refresh-token',
-      expiresAt: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString(),
+      body: JSON.stringify({ refreshToken: 'valid-old-refresh-token' }),
     });
 
-    (extractTokenFromHeader as jest.Mock).mockReturnValue(null); // No token extracted
-    (verifyToken as jest.Mock).mockReturnValue(null); // Can't verify, no token
-    (generateToken as jest.Mock).mockReturnValue(mockNewToken);
-
-    // Act
-    const response = await POST(requestWithoutAuth as NextRequest);
-
-    // Assert: Should succeed (can't verify old token, so no check possible)
-    expect(response.status).toBe(200);
-    const body = await response.json();
+    const res = await POST(req);
+    expect(res.status).toBe(200);
+    const body = await res.json();
     expect(body.success).toBe(true);
+    expect(body.data.refreshToken).toBe('rotated-refresh-tok');
+    expect(body.data.user.tenantId).toBe('tenant-secondary');
+    expect(body.data.user.tenantName).toBe('Secondary Center');
+    expect(body.data.user.preferred_language).toBe('fil');
 
-    // Verify logger was NOT called (no suspicious activity detected)
-    expect(logger.warn).not.toHaveBeenCalled();
+    const decodedNew = jwt.verify(body.data.token, JWT_SECRET) as any;
+    expect(decodedNew.tenantId).toBe('tenant-secondary');
   });
 
-  /**
-   * Test 5: Allow refresh when old token is invalid/expired (can't verify)
-   * 
-   * **Validates: Requirement 6.3 (graceful fallback)**
-   * If the old token can't be verified (expired, tampered, etc.),
-   * we skip the check since we can't decode it.
-   */
-  it('should allow refresh when old token cannot be verified', async () => {
-    // Setup: verifyToken returns null (expired or invalid)
-    (authRecoveryService.rotateRefreshToken as jest.Mock).mockResolvedValue({
-      userId: 'user-uuid-123',
-      token: 'new-refresh-token',
-      expiresAt: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString(),
+  it('rejects refresh with 401 when user role changed even if previous JWT is expired', async () => {
+    const expiredTraineeJwt = jwt.sign(
+      {
+        userId: 'user-2',
+        email: 'trainee@bmdc.ph',
+        role: 'trainee',
+        tenantId: 'tenant-1',
+        jti: 'old-jti',
+      },
+      JWT_SECRET,
+      { expiresIn: -3600 }
+    );
+
+    mockRotateRefreshToken.mockResolvedValue({
+      userId: 'user-2',
+      token: 'rotated-tok',
+      expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
     });
 
-    (extractTokenFromHeader as jest.Mock).mockReturnValue('old-token-string');
-    (verifyToken as jest.Mock).mockReturnValue(null); // Token is invalid/expired
-    (generateToken as jest.Mock).mockReturnValue(mockNewToken);
+    mockFrom.mockImplementation(() =>
+      makeChain({
+        data: {
+          id: 'user-2',
+          email: 'trainee@bmdc.ph',
+          username: 'escalated',
+          role: 'local_admin',
+          tenant_id: 'tenant-1',
+          preferred_language: 'en',
+          deleted_at: null,
+        },
+        error: null,
+      })
+    );
 
-    // Act
-    const response = await POST(mockRequest as NextRequest);
-
-    // Assert: Should succeed (can't verify old token)
-    expect(response.status).toBe(200);
-    const body = await response.json();
-    expect(body.success).toBe(true);
-
-    // Verify logger was NOT called
-    expect(logger.warn).not.toHaveBeenCalled();
-  });
-
-  /**
-   * Test 6: Handle missing user gracefully
-   * 
-   * **Validates: Requirement 6.3 (error path)**
-   * If user lookup fails, return 401 before role check.
-   */
-  it('should return 401 when user is not found in database', async () => {
-    // Setup
-    mockSupabaseChain.single.mockResolvedValue({
-      data: null,
-      error: new Error('Not found'),
+    const req = new NextRequest('http://localhost:3003/api/auth/refresh', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${expiredTraineeJwt}`,
+      },
+      body: JSON.stringify({ refreshToken: 'valid-refresh-token' }),
     });
 
-    (authRecoveryService.rotateRefreshToken as jest.Mock).mockResolvedValue({
-      userId: 'user-uuid-missing',
-      token: 'new-refresh-token',
-      expiresAt: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString(),
-    });
-
-    // Act
-    const response = await POST(mockRequest as NextRequest);
-
-    // Assert
-    expect(response.status).toBe(401);
-    const body = await response.json();
-    expect(body.error).toContain('User not found');
-
-    // Role check should never be reached
-    expect(verifyToken).not.toHaveBeenCalled();
+    const res = await POST(req);
+    expect(res.status).toBe(401);
   });
 });

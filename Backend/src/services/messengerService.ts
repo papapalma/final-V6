@@ -1,6 +1,11 @@
 import { EventEmitter } from 'events';
+import crypto from 'crypto';
+import path from 'path';
+import { promises as fs } from 'fs';
 import { supabaseAdmin } from '@/lib/supabase-admin';
 import { logger } from '@/utils/logger';
+import { isUserSoftDeleted, isMissingDeletedAtColumnError } from '@/lib/userSoftDelete';
+import { sendPushNotificationToTargets } from '@/services/pushService';
 
 // Global Event Emitter and TTL caches anchored on globalThis so
 // separate Next.js App Router route chunks share the exact same instances.
@@ -11,15 +16,33 @@ interface CachedUserEntry {
   expiresAt: number;
 }
 
+export interface SseTicketEntry {
+  userId: string;
+  tenantId: string;
+  role: string;
+  expiresAt: number;
+}
+
 const USER_DETAILS_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const USER_DETAILS_CACHE_MAX = 1000;
 const PROGRAM_GC_SYNC_TTL_MS = 60 * 1000; // 60 seconds
+const SSE_TICKET_TTL_MS = 30 * 1000; // 30 seconds, single-use
+
+export const MAX_MESSAGE_CONTENT_LENGTH = 4000;
+export const MAX_ATTACHMENT_NAME_LENGTH = 255;
+export const PRIVATE_MESSENGER_UPLOAD_DIR = path.join(process.cwd(), 'private_uploads');
+
+const MESSAGE_SEND_LIMIT = { max: 30, windowMs: 60 * 1000 };
+const CONVERSATION_CREATE_LIMIT = { max: 15, windowMs: 60 * 1000 };
+const ATTACHMENT_UPLOAD_LIMIT = { max: 20, windowMs: 60 * 1000 };
 
 const globalForMessenger = globalThis as typeof globalThis & {
   __bmdcMessengerEvents?: MessengerEventEmitter;
   __bmdcUserDetailsCache?: Map<string, CachedUserEntry>;
   __bmdcProgramGcSyncCache?: Map<string, number>;
   __bmdcProgramGcSyncInFlight?: Map<string, Promise<void>>;
+  __bmdcMessengerSseTickets?: Map<string, SseTicketEntry>;
+  __bmdcMessengerRateLimits?: Map<string, number[]>;
 };
 
 export const messengerEvents =
@@ -39,17 +62,28 @@ const programGcSyncInFlight =
   globalForMessenger.__bmdcProgramGcSyncInFlight ??
   (globalForMessenger.__bmdcProgramGcSyncInFlight = new Map<string, Promise<void>>());
 
+const sseTicketStore =
+  globalForMessenger.__bmdcMessengerSseTickets ??
+  (globalForMessenger.__bmdcMessengerSseTickets = new Map<string, SseTicketEntry>());
+
+const rateLimitStore =
+  globalForMessenger.__bmdcMessengerRateLimits ??
+  (globalForMessenger.__bmdcMessengerRateLimits = new Map<string, number[]>());
+
 /**
- * Clear in-memory Messenger TTL caches (used by explicit ?sync=1 refreshes and tests).
+ * Clear in-memory Messenger TTL caches, rate-limit buckets, and SSE tickets (used by ?sync=1 and tests).
  */
 export function clearMessengerCaches(): void {
   userDetailsCache.clear();
   programGcSyncCache.clear();
   programGcSyncInFlight.clear();
+  sseTicketStore.clear();
+  rateLimitStore.clear();
 }
 
 export const DEFAULT_BMDC_TENANT_ID = '194876de-a68c-4d33-8f80-c0978e5d44b3';
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SAFE_ATTACHMENT_FILENAME_REGEX = /^[0-9a-zA-Z._-]+$/;
 
 export const STAFF_ROLES = [
   'local_admin',
@@ -57,7 +91,7 @@ export const STAFF_ROLES = [
   'staff_inventory_manager',
 ] as const;
 
-export const ALL_STAFF_AND_ADMIN_ROLES = [...STAFF_ROLES, 'super_admin'] as const;
+export const MESSENGER_ALLOWED_ROLES = [...STAFF_ROLES, 'trainee'] as const;
 
 export const ACTIVE_ENROLLMENT_STATUSES = [
   'enrolled',
@@ -83,11 +117,199 @@ export function isValidUuid(value?: string | null): value is string {
   return Boolean(value && UUID_REGEX.test(value));
 }
 
-export function resolveTenantId(tenantId?: string | null): string {
-  if (isValidUuid(tenantId)) {
-    return tenantId;
+/**
+ * Enforce that Super Admin accounts are completely excluded from Messenger.
+ */
+export function assertNotSuperAdmin(role?: string | null): void {
+  if (role === 'super_admin') {
+    throw new MessengerError('Messenger is disabled for Super Admin accounts', 403);
   }
-  return DEFAULT_BMDC_TENANT_ID;
+}
+
+/**
+ * Fail-closed tenant resolution for all Messenger operations:
+ * rejects missing, malformed, or platform sentinel tenant IDs with 403.
+ */
+export function requireMessengerTenantId(tenantId?: string | null): string {
+  if (!isValidUuid(tenantId)) {
+    throw new MessengerError('Access denied: Valid organization tenant context is required', 403);
+  }
+  return tenantId;
+}
+
+/**
+ * Fail-closed alias preserved for callers importing resolveTenantId.
+ */
+export function resolveTenantId(tenantId?: string | null): string {
+  return requireMessengerTenantId(tenantId);
+}
+
+/**
+ * Sliding-window per-user rate limit helper for messenger endpoints.
+ */
+export function enforceMessengerRateLimit(
+  userId: string,
+  bucket: 'send' | 'create_dm' | 'upload',
+  limitConfig?: { max: number; windowMs: number }
+): void {
+  const { max, windowMs } =
+    limitConfig ??
+    (bucket === 'send'
+      ? MESSAGE_SEND_LIMIT
+      : bucket === 'create_dm'
+      ? CONVERSATION_CREATE_LIMIT
+      : ATTACHMENT_UPLOAD_LIMIT);
+
+  const key = `${bucket}:${userId}`;
+  const now = Date.now();
+  const recent = (rateLimitStore.get(key) || []).filter((ts) => now - ts < windowMs);
+  if (recent.length >= max) {
+    rateLimitStore.set(key, recent);
+    throw new MessengerError('Too many requests. Please wait a moment before trying again.', 429);
+  }
+  recent.push(now);
+  rateLimitStore.set(key, recent);
+}
+
+/**
+ * Verify uploaded file magic bytes match the declared extension so executable/HTML payloads
+ * cannot be uploaded under a spoofed image/document extension.
+ */
+export function validateAttachmentMagicBytes(
+  buffer: Buffer,
+  ext: string
+): { valid: boolean; kind: 'image' | 'file' } {
+  if (buffer.length === 0) {
+    return { valid: false, kind: 'file' };
+  }
+
+  const normalizedExt = ext.toLowerCase();
+  const hasPrefix = (bytes: number[]) =>
+    buffer.length >= bytes.length && bytes.every((b, idx) => buffer[idx] === b);
+
+  switch (normalizedExt) {
+    case '.jpg':
+    case '.jpeg':
+      return { valid: hasPrefix([0xff, 0xd8, 0xff]), kind: 'image' };
+    case '.png':
+      return { valid: hasPrefix([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), kind: 'image' };
+    case '.gif': {
+      const header = buffer.subarray(0, 6).toString('ascii');
+      return { valid: header === 'GIF87a' || header === 'GIF89a', kind: 'image' };
+    }
+    case '.webp': {
+      const riff = buffer.subarray(0, 4).toString('ascii');
+      const webp = buffer.subarray(8, 12).toString('ascii');
+      return { valid: buffer.length >= 12 && riff === 'RIFF' && webp === 'WEBP', kind: 'image' };
+    }
+    case '.pdf':
+      return { valid: buffer.subarray(0, 5).toString('ascii') === '%PDF-', kind: 'file' };
+    case '.docx':
+    case '.xlsx':
+      return {
+        valid:
+          hasPrefix([0x50, 0x4b, 0x03, 0x04]) ||
+          hasPrefix([0x50, 0x4b, 0x05, 0x06]) ||
+          hasPrefix([0x50, 0x4b, 0x07, 0x08]),
+        kind: 'file',
+      };
+    case '.doc':
+    case '.xls':
+      return {
+        valid: hasPrefix([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]),
+        kind: 'file',
+      };
+    case '.txt': {
+      // Reject NUL bytes (binary masquerading as text) and PE/ELF executables
+      if (buffer.includes(0x00)) return { valid: false, kind: 'file' };
+      if (hasPrefix([0x4d, 0x5a]) || hasPrefix([0x7f, 0x45, 0x4c, 0x46])) {
+        return { valid: false, kind: 'file' };
+      }
+      return { valid: true, kind: 'file' };
+    }
+    default:
+      return { valid: false, kind: 'file' };
+  }
+}
+
+export function getPrivateAttachmentAbsolutePath(
+  tenantId: string,
+  conversationId: string,
+  filename: string
+): string {
+  const safeTenant = requireMessengerTenantId(tenantId);
+  if (!isValidUuid(conversationId)) {
+    throw new MessengerError('Invalid conversationId', 400);
+  }
+  if (
+    !filename ||
+    !SAFE_ATTACHMENT_FILENAME_REGEX.test(filename) ||
+    filename.includes('..') ||
+    filename.includes('/') ||
+    filename.includes('\\')
+  ) {
+    throw new MessengerError('Invalid attachment filename', 400);
+  }
+  const baseDir = path.resolve(PRIVATE_MESSENGER_UPLOAD_DIR, safeTenant, 'messenger', conversationId);
+  const fullPath = path.resolve(baseDir, filename);
+  if (!fullPath.startsWith(baseDir + path.sep)) {
+    throw new MessengerError('Invalid attachment path', 400);
+  }
+  return fullPath;
+}
+
+export function extractLegacyMessengerFilename(attachmentUrl: string, tenantId: string): string | null {
+  const prefix = `/uploads/${tenantId}/messenger/`;
+  if (!attachmentUrl.toLowerCase().startsWith(prefix.toLowerCase())) {
+    return null;
+  }
+  const remainder = attachmentUrl.slice(prefix.length);
+  if (!remainder || !SAFE_ATTACHMENT_FILENAME_REGEX.test(remainder) || remainder.includes('..')) {
+    return null;
+  }
+  return remainder;
+}
+
+function validateAttachmentForConversation(
+  attachment: MessageAttachment,
+  conversationId: string,
+  tenantId: string
+): MessageAttachment {
+  const rawUrl = String(attachment.url || '').replace(/\\/g, '/').trim();
+  const privatePrefix = `/api/messages/${conversationId}/attachments/`;
+  const legacyPrefix = `/uploads/${tenantId}/messenger/`;
+
+  let safeFilename: string | null = null;
+  if (rawUrl.toLowerCase().startsWith(privatePrefix.toLowerCase())) {
+    const rest = rawUrl.slice(privatePrefix.length);
+    if (rest && SAFE_ATTACHMENT_FILENAME_REGEX.test(rest) && !rest.includes('..')) {
+      safeFilename = rest;
+    }
+  } else if (rawUrl.toLowerCase().startsWith(legacyPrefix.toLowerCase())) {
+    const rest = rawUrl.slice(legacyPrefix.length);
+    if (rest && SAFE_ATTACHMENT_FILENAME_REGEX.test(rest) && !rest.includes('..')) {
+      safeFilename = rest;
+    }
+  }
+
+  if (!safeFilename) {
+    throw new MessengerError('Access denied: Attachment does not belong to this conversation', 403);
+  }
+
+  const normalizedType: 'image' | 'file' = attachment.type === 'image' ? 'image' : 'file';
+  const cleanName = path
+    .basename(String(attachment.name || safeFilename))
+    .replace(/[\r\n\t\x00-\x1f]/g, '')
+    .trim()
+    .slice(0, MAX_ATTACHMENT_NAME_LENGTH);
+
+  return {
+    url: rawUrl.toLowerCase().startsWith(privatePrefix.toLowerCase())
+      ? `${privatePrefix}${safeFilename}`
+      : `${legacyPrefix}${safeFilename}`,
+    type: normalizedType,
+    name: cleanName || 'attachment',
+  };
 }
 
 function normalizeEmail(email?: string | null): string {
@@ -103,14 +325,14 @@ function chunkArray<T>(items: T[], chunkSize: number = 200): T[][] {
   return chunks;
 }
 
-function setCachedUserSummary(id: string, summary: UserSummary): void {
-  if (userDetailsCache.size >= USER_DETAILS_CACHE_MAX && !userDetailsCache.has(id)) {
+function setCachedUserSummary(cacheKey: string, summary: UserSummary): void {
+  if (userDetailsCache.size >= USER_DETAILS_CACHE_MAX && !userDetailsCache.has(cacheKey)) {
     const oldestKey = userDetailsCache.keys().next().value;
     if (oldestKey !== undefined) {
       userDetailsCache.delete(oldestKey);
     }
   }
-  userDetailsCache.set(id, {
+  userDetailsCache.set(cacheKey, {
     value: summary,
     expiresAt: Date.now() + USER_DETAILS_CACHE_TTL_MS,
   });
@@ -184,14 +406,21 @@ function pickPreferredTrainee(current: TraineeRecord | undefined, candidate: Tra
  * Resolves trainee records for a batch of trainee users across all 3 link paths:
  * 1. trainee_accounts (primary normalized link)
  * 2. trainees.user_id (legacy / post-approval column)
- * 3. case-insensitive trainees.email fallback
+ * 3. case-insensitive trainees.email fallback (strictly scoped by tenantId when provided)
  */
 export async function resolveTraineesForUsers(
-  users: Pick<BasicUserRecord, 'id' | 'email' | 'role'>[]
+  users: Pick<BasicUserRecord, 'id' | 'email' | 'role'>[],
+  tenantId?: string
 ): Promise<Map<string, TraineeRecord>> {
   const traineeUsers = users.filter((u) => u.role === 'trainee');
   const traineeByUserId = new Map<string, TraineeRecord>();
   if (traineeUsers.length === 0) return traineeByUserId;
+
+  const scopedTenantId = isValidUuid(tenantId) ? tenantId : undefined;
+  const matchesTenant = (t: TraineeRecord): boolean =>
+    !scopedTenantId ||
+    !t.tenant_id ||
+    t.tenant_id.toLowerCase() === scopedTenantId.toLowerCase();
 
   const traineeSelect =
     'id, user_id, first_name, last_name, email, photo_path, thumbnail_path, registration_status, status, deleted_at, tenant_id';
@@ -199,16 +428,20 @@ export async function resolveTraineesForUsers(
   // Stage 1: trainee_accounts join
   const allTraineeUserIds = traineeUsers.map((u) => u.id);
   for (const idChunk of chunkArray(allTraineeUserIds)) {
-    const { data: accountLinks } = await supabaseAdmin
+    let query = supabaseAdmin
       .from('trainee_accounts')
-      .select(`user_id, trainee_id, trainees(${traineeSelect})`)
+      .select(`user_id, trainee_id, tenant_id, trainees(${traineeSelect})`)
       .in('user_id', idChunk);
+    if (scopedTenantId) {
+      query = query.eq('tenant_id', scopedTenantId);
+    }
+    const { data: accountLinks } = await query;
 
     for (const row of accountLinks || []) {
       const joined = Array.isArray((row as any).trainees)
         ? (row as any).trainees[0]
         : (row as any).trainees;
-      if (joined && row.user_id) {
+      if (joined && row.user_id && matchesTenant(joined as TraineeRecord)) {
         traineeByUserId.set(
           row.user_id,
           pickPreferredTrainee(traineeByUserId.get(row.user_id), joined as TraineeRecord)
@@ -221,13 +454,17 @@ export async function resolveTraineesForUsers(
   const unmappedAfterStage1 = traineeUsers.filter((u) => !traineeByUserId.has(u.id));
   if (unmappedAfterStage1.length > 0) {
     for (const idChunk of chunkArray(unmappedAfterStage1.map((u) => u.id))) {
-      const { data: directTrainees } = await supabaseAdmin
+      let query = supabaseAdmin
         .from('trainees')
         .select(traineeSelect)
         .in('user_id', idChunk);
+      if (scopedTenantId) {
+        query = query.eq('tenant_id', scopedTenantId);
+      }
+      const { data: directTrainees } = await query;
 
       for (const t of (directTrainees || []) as TraineeRecord[]) {
-        if (t.user_id) {
+        if (t.user_id && matchesTenant(t)) {
           traineeByUserId.set(
             t.user_id,
             pickPreferredTrainee(traineeByUserId.get(t.user_id), t)
@@ -237,7 +474,7 @@ export async function resolveTraineesForUsers(
     }
   }
 
-  // Stage 3: case-insensitive email fallback
+  // Stage 3: case-insensitive email fallback (strictly scoped by tenantId when provided)
   const unmappedAfterStage2 = traineeUsers.filter(
     (u) => !traineeByUserId.has(u.id) && normalizeEmail(u.email)
   );
@@ -254,12 +491,17 @@ export async function resolveTraineesForUsers(
 
     const traineeByEmail = new Map<string, TraineeRecord>();
     for (const emailChunk of chunkArray(emailCandidates)) {
-      const { data: emailTrainees } = await supabaseAdmin
+      let query = supabaseAdmin
         .from('trainees')
         .select(traineeSelect)
         .in('email', emailChunk);
+      if (scopedTenantId) {
+        query = query.eq('tenant_id', scopedTenantId);
+      }
+      const { data: emailTrainees } = await query;
 
       for (const t of (emailTrainees || []) as TraineeRecord[]) {
+        if (!matchesTenant(t)) continue;
         const key = normalizeEmail(t.email);
         if (key) {
           traineeByEmail.set(key, pickPreferredTrainee(traineeByEmail.get(key), t));
@@ -271,12 +513,16 @@ export async function resolveTraineesForUsers(
       const targetEmail = normalizeEmail(u.email);
       let matched = traineeByEmail.get(targetEmail);
       if (!matched) {
-        const { data: ilikeMatches } = await supabaseAdmin
+        let query = supabaseAdmin
           .from('trainees')
           .select(traineeSelect)
           .ilike('email', targetEmail);
+        if (scopedTenantId) {
+          query = query.eq('tenant_id', scopedTenantId);
+        }
+        const { data: ilikeMatches } = await query;
         for (const t of (ilikeMatches || []) as TraineeRecord[]) {
-          if (normalizeEmail(t.email) === targetEmail) {
+          if (normalizeEmail(t.email) === targetEmail && matchesTenant(t)) {
             matched = pickPreferredTrainee(matched, t);
           }
         }
@@ -291,14 +537,19 @@ export async function resolveTraineesForUsers(
 }
 
 /**
- * Resolves display name and avatar for a given list of user IDs with a 5-minute TTL cache.
+ * Resolves display name and avatar for a given list of user IDs with a 5-minute TTL cache
+ * keyed cleanly by (tenantId, userId) to avoid any cross-tenant cache bleed.
  */
 export async function resolveUserDetails(
   userIds: string[],
-  options?: { bypassCache?: boolean }
+  options?: { bypassCache?: boolean; tenantId?: string }
 ): Promise<Record<string, UserSummary>> {
   const uniqueIds = Array.from(new Set(userIds.filter(Boolean)));
   if (uniqueIds.length === 0) return {};
+
+  const scopedTenantId = isValidUuid(options?.tenantId) ? options!.tenantId : undefined;
+  const cacheNamespace = scopedTenantId || 'global';
+  const cacheKeyFor = (id: string) => `${cacheNamespace}:${id}`;
 
   const userMap: Record<string, UserSummary> = {};
   const missingIds: string[] = [];
@@ -308,11 +559,11 @@ export async function resolveUserDetails(
     missingIds.push(...uniqueIds);
   } else {
     for (const id of uniqueIds) {
-      const cached = userDetailsCache.get(id);
+      const cached = userDetailsCache.get(cacheKeyFor(id));
       if (cached && cached.expiresAt > now) {
         userMap[id] = cached.value;
       } else {
-        if (cached) userDetailsCache.delete(id);
+        if (cached) userDetailsCache.delete(cacheKeyFor(id));
         missingIds.push(id);
       }
     }
@@ -323,27 +574,28 @@ export async function resolveUserDetails(
   }
 
   try {
-    const users: BasicUserRecord[] = [];
-    for (const idChunk of chunkArray(missingIds)) {
-      const { data } = await supabaseAdmin
-        .from('users')
-        .select('id, email, username, role')
-        .in('id', idChunk);
-      if (data) users.push(...(data as BasicUserRecord[]));
-    }
-
+    const users = await fetchUsersByIds(missingIds);
     if (users.length === 0) return userMap;
 
     const hasNonTraineeUsers = users.some((u) => u.role !== 'trainee' && u.email);
     const [traineeMap, instructorsResult] = await Promise.all([
-      resolveTraineesForUsers(users),
+      resolveTraineesForUsers(users, scopedTenantId),
       hasNonTraineeUsers
         ? supabaseAdmin.from('instructors').select('first_name, last_name, email, photo_path')
         : Promise.resolve({ data: [] as InstructorRecord[] }),
     ]);
 
     const instructorMap = new Map<string, InstructorRecord>();
-    for (const inst of ((instructorsResult as any)?.data || []) as InstructorRecord[]) {
+    for (const inst of ((instructorsResult as any)?.data || []) as Array<
+      InstructorRecord & { tenant_id?: string | null }
+    >) {
+      if (
+        scopedTenantId &&
+        inst.tenant_id &&
+        inst.tenant_id.toLowerCase() !== scopedTenantId.toLowerCase()
+      ) {
+        continue;
+      }
       const key = normalizeEmail(inst.email);
       if (key) instructorMap.set(key, inst);
     }
@@ -382,7 +634,7 @@ export async function resolveUserDetails(
         avatar,
       };
       userMap[u.id] = summary;
-      setCachedUserSummary(u.id, summary);
+      setCachedUserSummary(cacheKeyFor(u.id), summary);
     }
   } catch (error) {
     logger.error('Failed to resolve user details', { error });
@@ -396,23 +648,38 @@ async function fetchUsersByIds(userIds: string[]): Promise<BasicUserRecord[]> {
   if (uniqueIds.length === 0) return [];
   const rows: BasicUserRecord[] = [];
   for (const idChunk of chunkArray(uniqueIds)) {
-    const { data, error } = await supabaseAdmin
+    const res = await supabaseAdmin
       .from('users')
-      .select('id, email, username, role')
+      .select('id, email, username, role, deleted_at')
       .in('id', idChunk);
-    if (error) throw error;
-    if (data) rows.push(...(data as BasicUserRecord[]));
+
+    if (res.error) {
+      if (isMissingDeletedAtColumnError(res.error)) {
+        const fallback = await supabaseAdmin
+          .from('users')
+          .select('id, email, username, role')
+          .in('id', idChunk);
+        if (fallback.error) throw fallback.error;
+        if (fallback.data) rows.push(...(fallback.data as BasicUserRecord[]));
+        continue;
+      }
+      throw res.error;
+    }
+
+    if (res.data) {
+      for (const row of res.data as Array<BasicUserRecord & { deleted_at?: string | null }>) {
+        if (!row.deleted_at) {
+          rows.push({
+            id: row.id,
+            email: row.email,
+            username: row.username,
+            role: row.role,
+          });
+        }
+      }
+    }
   }
   return rows;
-}
-
-async function fetchSuperAdminUsers(): Promise<BasicUserRecord[]> {
-  const { data, error } = await supabaseAdmin
-    .from('users')
-    .select('id, email, username, role')
-    .eq('role', 'super_admin');
-  if (error) throw error;
-  return (data || []) as BasicUserRecord[];
 }
 
 async function fetchTenantMemberUserIds(tenantId: string): Promise<string[]> {
@@ -422,15 +689,6 @@ async function fetchTenantMemberUserIds(tenantId: string): Promise<string[]> {
     .eq('tenant_id', tenantId);
   if (error) throw error;
   return Array.from(new Set((data || []).map((r: any) => r.user_id).filter(Boolean)));
-}
-
-async function fetchActiveTenantIds(): Promise<string[]> {
-  const { data, error } = await supabaseAdmin
-    .from('tenants')
-    .select('id')
-    .eq('status', 'active');
-  if (error) throw error;
-  return (data || []).map((t: any) => t.id).filter(Boolean);
 }
 
 /**
@@ -446,7 +704,11 @@ async function fetchEnrolledTraineeUserIdsByProgram(
   if (programs.length === 0) return result;
 
   const programIds = programs.map((p) => p.id);
-  const programTenantMap = new Map(programs.map((p) => [p.id, resolveTenantId(p.tenant_id)]));
+  const programTenantMap = new Map(
+    programs
+      .filter((p) => isValidUuid(p.tenant_id))
+      .map((p) => [p.id, p.tenant_id])
+  );
 
   // 1. Batch-fetch all non-dropped enrollments across target programs
   const enrollments: Array<{ program_id: string; trainee_id: string }> = [];
@@ -578,9 +840,108 @@ async function fetchEnrolledTraineeUserIdsByProgram(
 
 export class MessengerService {
   /**
-   * Automatically ensure Program Group Chats exist, contain all valid tenant staff,
-   * super admins, and active non-dropped enrolled trainees, and prune stale/orphaned
-   * participants from program_group chats.
+   * Issue a short-lived (30s) single-use SSE stream ticket bound to authenticated user + tenant.
+   */
+  static createStreamTicket(userId: string, tenantId: string, role: string): string {
+    assertNotSuperAdmin(role);
+    const resolvedTenantId = requireMessengerTenantId(tenantId);
+
+    // Prune expired tickets opportunistically to bound memory
+    const now = Date.now();
+    if (sseTicketStore.size > 200) {
+      for (const [key, entry] of sseTicketStore.entries()) {
+        if (entry.expiresAt <= now) {
+          sseTicketStore.delete(key);
+        }
+      }
+    }
+
+    const ticket = crypto.randomBytes(24).toString('hex');
+    sseTicketStore.set(ticket, {
+      userId,
+      tenantId: resolvedTenantId,
+      role,
+      expiresAt: now + SSE_TICKET_TTL_MS,
+    });
+    return ticket;
+  }
+
+  /**
+   * Consume a single-use SSE ticket, rejecting expired, soft-deleted, or super_admin sessions.
+   */
+  static async consumeStreamTicket(ticket: string): Promise<SseTicketEntry | null> {
+    if (!ticket || !/^[0-9a-f]{48}$/i.test(ticket)) {
+      return null;
+    }
+    const entry = sseTicketStore.get(ticket);
+    sseTicketStore.delete(ticket);
+    if (!entry || entry.expiresAt <= Date.now()) {
+      return null;
+    }
+    if (entry.role === 'super_admin' || !isValidUuid(entry.tenantId)) {
+      return null;
+    }
+    if (await isUserSoftDeleted(entry.userId)) {
+      return null;
+    }
+    return entry;
+  }
+
+  /**
+   * Verify user is an active participant inside the same organization tenant
+   * and that Super Admins are excluded.
+   */
+  static async assertConversationAccess(
+    conversationId: string,
+    userId: string,
+    tenantId: string,
+    role?: string
+  ): Promise<{
+    conversation: any;
+    participantRows: Array<{ user_id: string; joined_at?: string; last_read_at?: string }>;
+    tenantId: string;
+  }> {
+    assertNotSuperAdmin(role);
+    const resolvedTenantId = requireMessengerTenantId(tenantId);
+
+    if (!isValidUuid(conversationId)) {
+      throw new MessengerError('Invalid conversationId', 400);
+    }
+
+    const [convResult, partResult] = await Promise.all([
+      supabaseAdmin.from('conversations').select('*').eq('id', conversationId).single(),
+      supabaseAdmin
+        .from('conversation_participants')
+        .select('user_id, joined_at, last_read_at')
+        .eq('conversation_id', conversationId),
+    ]);
+
+    if (partResult.error) throw partResult.error;
+    if (convResult.error || !convResult.data) {
+      throw new MessengerError('Conversation not found', 404);
+    }
+
+    const conv = convResult.data;
+    if (!conv.tenant_id || conv.tenant_id.toLowerCase() !== resolvedTenantId.toLowerCase()) {
+      throw new MessengerError('Access denied: Conversation belongs to another organization', 403);
+    }
+
+    const participantRows = (partResult.data || []) as Array<{
+      user_id: string;
+      joined_at?: string;
+      last_read_at?: string;
+    }>;
+
+    if (!participantRows.some((p) => p.user_id === userId)) {
+      throw new MessengerError('Access denied: You are not a participant in this conversation', 403);
+    }
+
+    return { conversation: conv, participantRows, tenantId: conv.tenant_id };
+  }
+
+  /**
+   * Automatically ensure Program Group Chats exist within the caller's tenant, contain valid tenant staff
+   * and active non-dropped enrolled trainees, and prune stale/orphaned/super_admin participants.
    * Coalesced in-flight and throttled by a 60s TTL per (tenantId, userId, role).
    */
   static async syncProgramGroupChatsForUser(
@@ -589,7 +950,8 @@ export class MessengerService {
     role: string,
     options?: { force?: boolean }
   ): Promise<void> {
-    const resolvedTenantId = resolveTenantId(tenantId);
+    assertNotSuperAdmin(role);
+    const resolvedTenantId = requireMessengerTenantId(tenantId);
     const cacheKey = `${resolvedTenantId}:${userId}:${role}`;
 
     if (!options?.force) {
@@ -616,7 +978,7 @@ export class MessengerService {
             .maybeSingle();
 
           const traineeMap = userRow
-            ? await resolveTraineesForUsers([userRow as BasicUserRecord])
+            ? await resolveTraineesForUsers([userRow as BasicUserRecord], resolvedTenantId)
             : new Map<string, TraineeRecord>();
           const trainee = traineeMap.get(userId);
 
@@ -637,21 +999,13 @@ export class MessengerService {
                   const { data: programs } = await supabaseAdmin
                     .from('programs')
                     .select('id, name, tenant_id')
+                    .eq('tenant_id', resolvedTenantId)
                     .in('id', progChunk);
                   return (programs || []) as Array<{ id: string; name: string; tenant_id: string }>;
                 })
               );
               targetPrograms = progBatches.flat();
             }
-          }
-        } else if (role === 'super_admin') {
-          const activeTenantIds = await fetchActiveTenantIds();
-          if (activeTenantIds.length > 0) {
-            const { data: programs } = await supabaseAdmin
-              .from('programs')
-              .select('id, name, tenant_id')
-              .in('tenant_id', activeTenantIds);
-            targetPrograms = (programs || []) as Array<{ id: string; name: string; tenant_id: string }>;
           }
         } else {
           const { data: programs } = await supabaseAdmin
@@ -667,13 +1021,12 @@ export class MessengerService {
         }
 
         const uniqueTenantIds = Array.from(
-          new Set(targetPrograms.map((p) => resolveTenantId(p.tenant_id)))
+          new Set(targetPrograms.map((p) => p.tenant_id).filter((tid) => isValidUuid(tid)))
         );
         const programIds = targetPrograms.map((p) => p.id);
 
-        // Batch-load super admins, tenant staff per unique tenant, existing GCs, and enrolled trainees in parallel
-        const [superAdmins, staffEntries, existingGcsResult, enrolledByProgram] = await Promise.all([
-          fetchSuperAdminUsers(),
+        // Batch-load tenant staff (excluding super_admin and deleted users), existing GCs, and enrolled trainees
+        const [staffEntries, existingGcsResult, enrolledByProgram] = await Promise.all([
           Promise.all(
             uniqueTenantIds.map(async (tid) => {
               const memberIds = await fetchTenantMemberUserIds(tid);
@@ -690,6 +1043,7 @@ export class MessengerService {
                 .from('conversations')
                 .select('id, program_id, tenant_id, title')
                 .eq('type', 'program_group')
+                .eq('tenant_id', resolvedTenantId)
                 .in('program_id', progChunk);
               return data || [];
             })
@@ -697,7 +1051,6 @@ export class MessengerService {
           fetchEnrolledTraineeUserIdsByProgram(targetPrograms),
         ]);
 
-        const superAdminIds = superAdmins.map((u) => u.id);
         const staffIdsByTenant = new Map<string, string[]>(staffEntries);
 
         const convByProgramKey = new Map<string, { id: string; title: string }>();
@@ -707,8 +1060,8 @@ export class MessengerService {
           tenant_id: string;
           title: string;
         }>) {
-          if (c.program_id) {
-            convByProgramKey.set(`${resolveTenantId(c.tenant_id)}:${c.program_id}`, {
+          if (c.program_id && isValidUuid(c.tenant_id)) {
+            convByProgramKey.set(`${c.tenant_id}:${c.program_id}`, {
               id: c.id,
               title: c.title,
             });
@@ -717,12 +1070,12 @@ export class MessengerService {
 
         // Create any missing Program GC rows in parallel
         const missingPrograms = targetPrograms.filter(
-          (prog) => !convByProgramKey.has(`${resolveTenantId(prog.tenant_id)}:${prog.id}`)
+          (prog) => isValidUuid(prog.tenant_id) && !convByProgramKey.has(`${prog.tenant_id}:${prog.id}`)
         );
         if (missingPrograms.length > 0) {
           await Promise.all(
             missingPrograms.map(async (prog) => {
-              const progTenantId = resolveTenantId(prog.tenant_id);
+              const progTenantId = prog.tenant_id;
               const title = prog.name ? `${prog.name} (Program GC)` : 'Program Group Chat';
               const { data: newConv, error: insertConvErr } = await supabaseAdmin
                 .from('conversations')
@@ -759,10 +1112,10 @@ export class MessengerService {
           progTenantId: string;
         }> = [];
         for (const prog of targetPrograms) {
-          const progTenantId = resolveTenantId(prog.tenant_id);
-          const conv = convByProgramKey.get(`${progTenantId}:${prog.id}`);
+          if (!isValidUuid(prog.tenant_id)) continue;
+          const conv = convByProgramKey.get(`${prog.tenant_id}:${prog.id}`);
           if (conv) {
-            resolvedConvs.push({ convId: conv.id, progId: prog.id, progTenantId });
+            resolvedConvs.push({ convId: conv.id, progId: prog.id, progTenantId: prog.tenant_id });
           }
         }
 
@@ -796,14 +1149,13 @@ export class MessengerService {
           existingByConv.get(p.conversation_id)!.add(p.user_id);
         }
 
-        // Diff, upsert missing members, and prune stale/orphaned members concurrently
+        // Diff, upsert missing members, and prune stale/orphaned/super_admin members concurrently
         await Promise.all(
           resolvedConvs.map(async ({ convId, progId, progTenantId }) => {
             const tenantStaffIds = staffIdsByTenant.get(progTenantId) || [];
             const enrolledTraineeUserIds = enrolledByProgram.get(progId) || [];
             const validMemberSet = new Set<string>([
               ...tenantStaffIds,
-              ...superAdminIds,
               ...enrolledTraineeUserIds,
             ]);
 
@@ -859,7 +1211,7 @@ export class MessengerService {
   }
 
   /**
-   * List all conversations for the authenticated user
+   * List all conversations for the authenticated non-super-admin user within their tenant
    */
   static async listUserConversations(
     userId: string,
@@ -867,7 +1219,8 @@ export class MessengerService {
     role: string,
     options?: { forceSync?: boolean }
   ) {
-    const resolvedTenantId = resolveTenantId(tenantId);
+    assertNotSuperAdmin(role);
+    const resolvedTenantId = requireMessengerTenantId(tenantId);
 
     if (options?.forceSync) {
       userDetailsCache.clear();
@@ -891,7 +1244,7 @@ export class MessengerService {
     const conversationIds = participations.map((p) => p.conversation_id);
     const readMap = new Map(participations.map((p) => [p.conversation_id, p.last_read_at]));
 
-    // Fetch conversation metadata and all participants in parallel (chunked to avoid URL overflow)
+    // Fetch tenant-scoped conversation metadata and participants with last_read_at in parallel
     const convChunks = chunkArray(conversationIds);
     const [convBatches, allPartBatches] = await Promise.all([
       Promise.all(
@@ -900,12 +1253,14 @@ export class MessengerService {
             .from('conversations')
             .select(`
               id,
+              tenant_id,
               type,
               program_id,
               title,
               last_message_at,
               created_at
             `)
+            .eq('tenant_id', resolvedTenantId)
             .in('id', convChunk)
             .order('last_message_at', { ascending: false });
           return { data: data || [], error };
@@ -915,7 +1270,7 @@ export class MessengerService {
         convChunks.map(async (convChunk) => {
           const { data } = await supabaseAdmin
             .from('conversation_participants')
-            .select('conversation_id, user_id')
+            .select('conversation_id, user_id, joined_at, last_read_at')
             .in('conversation_id', convChunk);
           return data || [];
         })
@@ -928,6 +1283,9 @@ export class MessengerService {
 
     const conversations = convBatches
       .flatMap((b) => b.data)
+      .filter(
+        (c: any) => c.tenant_id && c.tenant_id.toLowerCase() === resolvedTenantId.toLowerCase()
+      )
       .sort((a: any, b: any) => {
         const aTime = a.last_message_at ? new Date(a.last_message_at).getTime() : 0;
         const bTime = b.last_message_at ? new Date(b.last_message_at).getTime() : 0;
@@ -937,11 +1295,33 @@ export class MessengerService {
     const allUserIds = Array.from<string>(new Set(allParticipants.map((p: any) => p.user_id)));
     const userDetailsMap = await resolveUserDetails(allUserIds, {
       bypassCache: options?.forceSync,
+      tenantId: resolvedTenantId,
     });
 
     // Fetch latest message & unread count for each conversation concurrently
     const result = await Promise.all(
       conversations.map(async (conv) => {
+        const rawConvParticipants = allParticipants.filter((p) => p.conversation_id === conv.id);
+        const convParts = rawConvParticipants
+          .map((p) => {
+            const details = userDetailsMap[p.user_id];
+            if (!details) return null;
+            return {
+              ...details,
+              joinedAt: p.joined_at,
+              lastReadAt: p.last_read_at,
+            };
+          })
+          .filter(Boolean) as Array<UserSummary & { joinedAt?: string; lastReadAt?: string }>;
+
+        // Never surface direct conversations involving a super_admin or missing active partner
+        if (conv.type === 'direct') {
+          const hasSuperAdmin = convParts.some((p) => p.role === 'super_admin');
+          if (hasSuperAdmin) {
+            return null;
+          }
+        }
+
         const lastReadAt = readMap.get(conv.id) || new Date(0).toISOString();
 
         const [latestMsgRes, unreadRes] = await Promise.all([
@@ -964,18 +1344,14 @@ export class MessengerService {
         const latestMsg = latestMsgs && latestMsgs.length > 0 ? latestMsgs[0] : null;
         const unreadCount = unreadRes.count || 0;
 
-        const convParts = allParticipants
-          .filter((p) => p.conversation_id === conv.id)
-          .map((p) => userDetailsMap[p.user_id])
-          .filter(Boolean);
-
         let displayTitle = conv.title;
-        let otherUser: UserSummary | undefined;
+        let otherUser: (UserSummary & { joinedAt?: string; lastReadAt?: string }) | undefined;
         if (conv.type === 'direct') {
           otherUser = convParts.find((p) => p.id !== userId);
-          if (otherUser) {
-            displayTitle = otherUser.name;
+          if (!otherUser) {
+            return null;
           }
+          displayTitle = otherUser.name;
         }
 
         return {
@@ -1001,96 +1377,85 @@ export class MessengerService {
       })
     );
 
-    return result;
+    return result.filter(Boolean);
   }
 
   /**
-   * Verify user is a participant and return the conversation's tenant_id UUID.
+   * Verify user is a participant in their own tenant (non-super-admin) and return conversation tenant_id UUID.
    */
-  static async getAuthorizedConversationTenantId(conversationId: string, userId: string): Promise<string> {
-    if (!isValidUuid(conversationId)) {
-      throw new MessengerError('Invalid conversationId', 400);
+  static async getAuthorizedConversationTenantId(
+    conversationId: string,
+    userId: string,
+    tenantId: string,
+    role?: string
+  ): Promise<string> {
+    const access = await this.assertConversationAccess(conversationId, userId, tenantId, role);
+    return access.tenantId;
+  }
+
+  /**
+   * Verify user has access to fetch an attachment inside a private conversation.
+   */
+  static async verifyAttachmentAccess(
+    conversationId: string,
+    attachmentUrlCandidates: string[],
+    userId: string,
+    tenantId: string,
+    role?: string
+  ): Promise<{ tenantId: string; conversationType: string }> {
+    const { conversation } = await this.assertConversationAccess(
+      conversationId,
+      userId,
+      tenantId,
+      role
+    );
+
+    if (attachmentUrlCandidates.length > 0) {
+      for (const urlChunk of chunkArray(attachmentUrlCandidates)) {
+        const { data: deletedRows } = await supabaseAdmin
+          .from('messages')
+          .select('id')
+          .eq('conversation_id', conversationId)
+          .in('attachment_url', urlChunk)
+          .eq('is_deleted', true)
+          .limit(1);
+
+        if (deletedRows && deletedRows.length > 0) {
+          throw new MessengerError('Attachment is no longer available', 404);
+        }
+      }
     }
 
-    const { data: part } = await supabaseAdmin
-      .from('conversation_participants')
-      .select('user_id')
-      .eq('conversation_id', conversationId)
-      .eq('user_id', userId)
-      .maybeSingle();
-
-    if (!part) {
-      throw new MessengerError('Access denied: You are not a participant in this conversation', 403);
-    }
-
-    const { data: conv, error } = await supabaseAdmin
-      .from('conversations')
-      .select('tenant_id')
-      .eq('id', conversationId)
-      .single();
-
-    if (error || !conv) {
-      throw new MessengerError('Conversation not found', 404);
-    }
-
-    return resolveTenantId(conv.tenant_id);
+    return { tenantId: conversation.tenant_id, conversationType: conversation.type };
   }
 
   /**
    * Combined fast-path fetch for GET /api/messages/[conversationId]:
-   * verifies membership once, fetches conversation + newest messages in parallel,
-   * resolves all user details via cache in one pass, and marks read non-blocking.
+   * verifies tenant + membership once, fetches newest messages,
+   * resolves user details via tenant-scoped cache, and broadcasts read receipt non-blocking.
    */
   static async getConversationWithMessages(
     conversationId: string,
     userId: string,
+    tenantId: string,
+    role?: string,
     limit: number = 60
   ) {
-    const { data: participants, error: partErr } = await supabaseAdmin
-      .from('conversation_participants')
-      .select('user_id, joined_at, last_read_at')
-      .eq('conversation_id', conversationId);
+    const { conversation: conv, participantRows, tenantId: convTenantId } =
+      await this.assertConversationAccess(conversationId, userId, tenantId, role);
 
-    if (partErr) throw partErr;
+    const { data: rawDescMessages, error: msgError } = await supabaseAdmin
+      .from('messages')
+      .select('*')
+      .eq('conversation_id', conversationId)
+      .order('created_at', { ascending: false })
+      .limit(limit);
 
-    const participantRows = (participants || []) as Array<{
-      user_id: string;
-      joined_at?: string;
-      last_read_at?: string;
-    }>;
-
-    if (!participantRows.some((p) => p.user_id === userId)) {
-      throw new MessengerError('Access denied: You are not a participant in this conversation', 403);
+    if (msgError) {
+      throw msgError;
     }
 
-    const [convResult, messagesResult] = await Promise.all([
-      supabaseAdmin.from('conversations').select('*').eq('id', conversationId).single(),
-      supabaseAdmin
-        .from('messages')
-        .select('*')
-        .eq('conversation_id', conversationId)
-        .order('created_at', { ascending: false })
-        .limit(limit),
-    ]);
-
-    if (convResult.error || !convResult.data) {
-      throw new MessengerError('Conversation not found', 404);
-    }
-    if (messagesResult.error) {
-      throw messagesResult.error;
-    }
-
-    const conv = convResult.data;
-    const rawMessages = [...(messagesResult.data || [])].reverse();
-
-    // Non-blocking read receipt update
-    void this.markAsRead(conversationId, userId).catch((err) => {
-      logger.warn('Background markAsRead failed in getConversationWithMessages', {
-        conversationId,
-        userId,
-        err,
-      });
-    });
+    const rawMessages = [...(rawDescMessages || [])].reverse();
 
     const allUserIds = Array.from<string>(
       new Set([
@@ -1098,7 +1463,26 @@ export class MessengerService {
         ...rawMessages.map((m: any) => m.sender_id),
       ])
     );
-    const userDetailsMap = await resolveUserDetails(allUserIds);
+    const userDetailsMap = await resolveUserDetails(allUserIds, { tenantId: convTenantId });
+
+    if (
+      conv.type === 'direct' &&
+      participantRows.some((p) => userDetailsMap[p.user_id]?.role === 'super_admin')
+    ) {
+      throw new MessengerError('Messenger is disabled for Super Admin accounts', 403);
+    }
+
+    // Non-blocking read receipt update + real-time Seen broadcast
+    void this.markAsRead(conversationId, userId, convTenantId, role, {
+      emitEvent: true,
+      preverifiedRecipients: participantRows.map((p) => p.user_id),
+    }).catch((err) => {
+      logger.warn('Background markAsRead failed in getConversationWithMessages', {
+        conversationId,
+        userId,
+        err,
+      });
+    });
 
     const mappedParticipants = participantRows
       .map((p) => {
@@ -1150,33 +1534,24 @@ export class MessengerService {
   /**
    * Get single conversation details with participants
    */
-  static async getConversationDetails(conversationId: string, userId: string) {
-    const { data: participants, error: partErr } = await supabaseAdmin
-      .from('conversation_participants')
-      .select('user_id, joined_at, last_read_at')
-      .eq('conversation_id', conversationId);
-
-    if (partErr) throw partErr;
-    const participantRows = (participants || []) as Array<{
-      user_id: string;
-      joined_at?: string;
-      last_read_at?: string;
-    }>;
-
-    if (!participantRows.some((p) => p.user_id === userId)) {
-      throw new MessengerError('Access denied: You are not a participant in this conversation', 403);
-    }
+  static async getConversationDetails(
+    conversationId: string,
+    userId: string,
+    tenantId: string,
+    role?: string
+  ) {
+    const { conversation: conv, participantRows, tenantId: convTenantId } =
+      await this.assertConversationAccess(conversationId, userId, tenantId, role);
 
     const userIds = participantRows.map((p) => p.user_id);
-    const [convResult, userDetailsMap] = await Promise.all([
-      supabaseAdmin.from('conversations').select('*').eq('id', conversationId).single(),
-      resolveUserDetails(userIds),
-    ]);
+    const userDetailsMap = await resolveUserDetails(userIds, { tenantId: convTenantId });
 
-    if (convResult.error || !convResult.data) {
-      throw new MessengerError('Conversation not found', 404);
+    if (
+      conv.type === 'direct' &&
+      participantRows.some((p) => userDetailsMap[p.user_id]?.role === 'super_admin')
+    ) {
+      throw new MessengerError('Messenger is disabled for Super Admin accounts', 403);
     }
-    const conv = convResult.data;
 
     const mappedParticipants = participantRows
       .map((p) => {
@@ -1210,17 +1585,19 @@ export class MessengerService {
   /**
    * Fetch the most recent `limit` messages for a conversation in chronological order and mark as read
    */
-  static async getMessages(conversationId: string, userId: string, limit: number = 60) {
-    const { data: part } = await supabaseAdmin
-      .from('conversation_participants')
-      .select('user_id')
-      .eq('conversation_id', conversationId)
-      .eq('user_id', userId)
-      .maybeSingle();
-
-    if (!part) {
-      throw new MessengerError('Access denied: Not a participant', 403);
-    }
+  static async getMessages(
+    conversationId: string,
+    userId: string,
+    tenantId: string,
+    role?: string,
+    limit: number = 60
+  ) {
+    const { participantRows, tenantId: convTenantId } = await this.assertConversationAccess(
+      conversationId,
+      userId,
+      tenantId,
+      role
+    );
 
     // Query newest `limit` messages descending, then reverse to chronological ascending
     const { data: rawMessages, error } = await supabaseAdmin
@@ -1236,12 +1613,15 @@ export class MessengerService {
 
     const messages = [...(rawMessages || [])].reverse();
 
-    void this.markAsRead(conversationId, userId).catch((err) => {
+    void this.markAsRead(conversationId, userId, convTenantId, role, {
+      emitEvent: true,
+      preverifiedRecipients: participantRows.map((p) => p.user_id),
+    }).catch((err) => {
       logger.warn('Background markAsRead failed in getMessages', { conversationId, userId, err });
     });
 
     const senderIds = Array.from<string>(new Set(messages.map((m: any) => m.sender_id)));
-    const userDetailsMap = await resolveUserDetails(senderIds);
+    const userDetailsMap = await resolveUserDetails(senderIds, { tenantId: convTenantId });
 
     return messages.map((m) => ({
       id: m.id,
@@ -1261,51 +1641,114 @@ export class MessengerService {
 
   /**
    * Fast-path sendMessage:
-   * 1. Single participant query verifies sender membership AND fetches SSE recipients.
-   * 2. Message insert runs concurrently with cached resolveUserDetails (0 DB queries when warm).
-   * 3. markAsRead runs non-blocking in the background so HTTP response returns immediately.
+   * 1. Validates role, tenant, content bounds, attachment ownership, and per-user rate limit.
+   * 2. Verifies conversation tenant + participant membership in one parallel batch with cached sender details.
+   * 3. For direct conversations, ensures the partner belongs to the same tenant (blocking super_admin / orphans).
+   * 4. Emits real-time event scoped to conversation recipients + tenant.
    */
   static async sendMessage(
     conversationId: string,
     senderId: string,
     content: string,
-    attachment?: MessageAttachment
+    attachment?: MessageAttachment,
+    tenantId?: string,
+    role?: string
   ) {
-    const { data: participants, error: partErr } = await supabaseAdmin
-      .from('conversation_participants')
-      .select('user_id')
-      .eq('conversation_id', conversationId);
+    assertNotSuperAdmin(role);
+    const resolvedTenantId = requireMessengerTenantId(tenantId);
 
-    if (partErr) throw partErr;
+    if (!isValidUuid(conversationId)) {
+      throw new MessengerError('Invalid conversationId', 400);
+    }
 
-    const recipientUserIds = (participants || []).map((p: any) => p.user_id).filter(Boolean);
+    const trimmedContent = typeof content === 'string' ? content.trim() : '';
+    if (trimmedContent.length > MAX_MESSAGE_CONTENT_LENGTH) {
+      throw new MessengerError(
+        `Message cannot exceed ${MAX_MESSAGE_CONTENT_LENGTH} characters`,
+        400
+      );
+    }
+
+    const sanitizedAttachment = attachment
+      ? validateAttachmentForConversation(attachment, conversationId, resolvedTenantId)
+      : undefined;
+
+    if (!trimmedContent && !sanitizedAttachment) {
+      throw new MessengerError('Message content or attachment is required', 400);
+    }
+
+    enforceMessengerRateLimit(senderId, 'send');
+
+    const [partResult, convResult, senderDetailsMap] = await Promise.all([
+      supabaseAdmin
+        .from('conversation_participants')
+        .select('user_id')
+        .eq('conversation_id', conversationId),
+      supabaseAdmin
+        .from('conversations')
+        .select('id, tenant_id, type')
+        .eq('id', conversationId)
+        .single(),
+      resolveUserDetails([senderId], { tenantId: resolvedTenantId }),
+    ]);
+
+    if (partResult.error) throw partResult.error;
+    if (convResult.error || !convResult.data) {
+      throw new MessengerError('Conversation not found', 404);
+    }
+
+    const conv = convResult.data;
+    if (!conv.tenant_id || conv.tenant_id.toLowerCase() !== resolvedTenantId.toLowerCase()) {
+      throw new MessengerError('Access denied: Conversation belongs to another organization', 403);
+    }
+
+    const recipientUserIds = (partResult.data || []).map((p: any) => p.user_id).filter(Boolean);
     if (!recipientUserIds.includes(senderId)) {
       throw new MessengerError('Access denied: Sender is not a participant', 403);
     }
 
-    const [insertResult, userDetailsMap] = await Promise.all([
-      supabaseAdmin
-        .from('messages')
-        .insert({
-          conversation_id: conversationId,
-          sender_id: senderId,
-          content: content.trim(),
-          attachment_url: attachment?.url || null,
-          attachment_type: attachment?.type || null,
-          attachment_name: attachment?.name || null,
-        })
-        .select('*')
-        .single(),
-      resolveUserDetails([senderId]),
-    ]);
+    // For private 1-on-1 DMs, confirm the other user still belongs to this tenant (blocks super_admin & orphans)
+    if (conv.type === 'direct') {
+      const otherParticipantIds = recipientUserIds.filter((uid: string) => uid !== senderId);
+      for (const otherId of otherParticipantIds) {
+        const cachedPartner = userDetailsCache.get(`${resolvedTenantId}:${otherId}`)?.value;
+        if (cachedPartner?.role === 'super_admin') {
+          throw new MessengerError('Messenger is disabled for Super Admin accounts', 403);
+        }
+        const { data: partnerTenant } = await supabaseAdmin
+          .from('users_tenants')
+          .select('user_id')
+          .eq('tenant_id', resolvedTenantId)
+          .eq('user_id', otherId)
+          .maybeSingle();
+        if (!partnerTenant) {
+          throw new MessengerError('Access denied: Conversation partner is not available', 403);
+        }
+      }
+    }
 
-    const { data: message, error } = insertResult;
+    const { data: message, error } = await supabaseAdmin
+      .from('messages')
+      .insert({
+        conversation_id: conversationId,
+        sender_id: senderId,
+        content: trimmedContent,
+        attachment_url: sanitizedAttachment?.url || null,
+        attachment_type: sanitizedAttachment?.type || null,
+        attachment_name: sanitizedAttachment?.name || null,
+      })
+      .select('*')
+      .single();
+
     if (error || !message) {
       throw error || new Error('Failed to create message');
     }
 
-    // Fire-and-forget read update so we don't block the send response
-    void this.markAsRead(conversationId, senderId).catch((err) => {
+    // Update sender's own read cursor non-blocking without spamming SSE
+    void this.markAsRead(conversationId, senderId, resolvedTenantId, role, {
+      emitEvent: false,
+      preverifiedRecipients: recipientUserIds,
+    }).catch((err) => {
       logger.warn('Background markAsRead failed after sendMessage', {
         conversationId,
         senderId,
@@ -1313,7 +1756,7 @@ export class MessengerService {
       });
     });
 
-    const sender = userDetailsMap[senderId];
+    const sender = senderDetailsMap[senderId];
 
     const messagePayload = {
       id: message.id,
@@ -1332,20 +1775,65 @@ export class MessengerService {
 
     messengerEvents.emit('new_message', {
       conversationId,
+      tenantId: resolvedTenantId,
       message: messagePayload,
       recipients: recipientUserIds,
     });
+
+    // Fire-and-forget privacy-safe Web Push for offline/background PWA recipients
+    // (never exposes raw private message content on device lock screens or push relays)
+    const pushRecipientIds = recipientUserIds.filter((uid: string) => uid !== senderId);
+    if (pushRecipientIds.length > 0) {
+      void sendPushNotificationToTargets(
+        resolvedTenantId,
+        { userIds: pushRecipientIds },
+        {
+          title: `New message from ${messagePayload.senderName}`,
+          body: sanitizedAttachment
+            ? 'Sent you an attachment — open Messenger to view'
+            : 'Open BMDC Messenger to read your message',
+          tag: `messenger-${conversationId}`,
+          url: `/messages?conversation=${encodeURIComponent(conversationId)}`,
+          data: {
+            type: 'messenger',
+            conversationId,
+          },
+        }
+      ).catch((pushErr) => {
+        logger.warn('Background messenger push notification failed', {
+          conversationId,
+          error: String(pushErr),
+        });
+      });
+    }
 
     return messagePayload;
   }
 
   /**
-   * Soft-unsend a message within 15 minutes
+   * Soft-unsend a message within 15 minutes and remove private attachment bytes from disk.
    */
-  static async unsendMessage(conversationId: string, messageId: string, userId: string) {
+  static async unsendMessage(
+    conversationId: string,
+    messageId: string,
+    userId: string,
+    tenantId: string,
+    role?: string
+  ) {
+    if (!messageId || typeof messageId !== 'string' || messageId.length > 128) {
+      throw new MessengerError('Invalid messageId', 400);
+    }
+
+    const { participantRows, tenantId: convTenantId } = await this.assertConversationAccess(
+      conversationId,
+      userId,
+      tenantId,
+      role
+    );
+
     const { data: message } = await supabaseAdmin
       .from('messages')
-      .select('id, sender_id, created_at, is_deleted')
+      .select('id, sender_id, created_at, is_deleted, attachment_url')
       .eq('id', messageId)
       .eq('conversation_id', conversationId)
       .single();
@@ -1368,26 +1856,35 @@ export class MessengerService {
       throw new MessengerError('Messages can only be unsent within 15 minutes of sending', 400);
     }
 
-    const [, participantsResult] = await Promise.all([
-      supabaseAdmin
-        .from('messages')
-        .update({
-          is_deleted: true,
-          deleted_at: new Date().toISOString(),
-          content: 'This message was unsent',
-          attachment_url: null,
-        })
-        .eq('id', messageId),
-      supabaseAdmin
-        .from('conversation_participants')
-        .select('user_id')
-        .eq('conversation_id', conversationId),
-    ]);
+    await supabaseAdmin
+      .from('messages')
+      .update({
+        is_deleted: true,
+        deleted_at: new Date().toISOString(),
+        content: 'This message was unsent',
+        attachment_url: null,
+        attachment_type: null,
+        attachment_name: null,
+      })
+      .eq('id', messageId);
 
-    const recipientUserIds = (participantsResult.data || []).map((p: any) => p.user_id);
+    // Best-effort cleanup of private attachment bytes on unsend
+    const privatePrefix = `/api/messages/${conversationId}/attachments/`;
+    if (typeof message.attachment_url === 'string' && message.attachment_url.startsWith(privatePrefix)) {
+      const filename = message.attachment_url.slice(privatePrefix.length);
+      try {
+        const absPath = getPrivateAttachmentAbsolutePath(convTenantId, conversationId, filename);
+        void fs.unlink(absPath).catch(() => {});
+      } catch {
+        // Ignore invalid legacy path
+      }
+    }
+
+    const recipientUserIds = participantRows.map((p) => p.user_id);
 
     messengerEvents.emit('message_unsend', {
       conversationId,
+      tenantId: convTenantId,
       messageId,
       recipients: recipientUserIds,
     });
@@ -1396,19 +1893,53 @@ export class MessengerService {
   }
 
   /**
-   * Mark conversation as read for this user
+   * Mark conversation as read for this user (tenant + participant verified)
+   * and emit a real-time `conversation_read` SSE event for Seen receipts.
    */
-  static async markAsRead(conversationId: string, userId: string) {
-    await supabaseAdmin
+  static async markAsRead(
+    conversationId: string,
+    userId: string,
+    tenantId: string,
+    role?: string,
+    options?: { emitEvent?: boolean; preverifiedRecipients?: string[] }
+  ): Promise<{ conversationId: string; userId: string; lastReadAt: string }> {
+    assertNotSuperAdmin(role);
+    const resolvedTenantId = requireMessengerTenantId(tenantId);
+
+    let recipients = options?.preverifiedRecipients;
+    let convTenantId = resolvedTenantId;
+
+    if (!recipients) {
+      const access = await this.assertConversationAccess(conversationId, userId, resolvedTenantId, role);
+      recipients = access.participantRows.map((p) => p.user_id);
+      convTenantId = access.tenantId;
+    }
+
+    const readAt = new Date().toISOString();
+    const { error } = await supabaseAdmin
       .from('conversation_participants')
-      .update({ last_read_at: new Date().toISOString() })
+      .update({ last_read_at: readAt })
       .eq('conversation_id', conversationId)
       .eq('user_id', userId);
+
+    if (error) throw error;
+
+    if (options?.emitEvent !== false) {
+      messengerEvents.emit('conversation_read', {
+        conversationId,
+        tenantId: convTenantId,
+        userId,
+        lastReadAt: readAt,
+        recipients,
+      });
+    }
+
+    return { conversationId, userId, lastReadAt: readAt };
   }
 
   /**
    * Find or create a 1-on-1 direct conversation between two users
-   * enforcing tenant isolation and role messaging policy.
+   * enforcing strict tenant isolation, active account status, and complete Super Admin exclusion.
    */
   static async getOrCreateDirectConversation(
     userAId: string,
@@ -1416,6 +1947,9 @@ export class MessengerService {
     tenantId: string,
     actorRole?: string
   ) {
+    assertNotSuperAdmin(actorRole);
+    const resolvedActorTenantId = requireMessengerTenantId(tenantId);
+
     if (!isValidUuid(userBId)) {
       throw new MessengerError('Invalid recipientId', 400);
     }
@@ -1424,28 +1958,58 @@ export class MessengerService {
       throw new MessengerError('Cannot start a direct conversation with yourself', 400);
     }
 
-    const { data: recipient, error: recipientErr } = await supabaseAdmin
-      .from('users')
-      .select('id, email, username, role')
-      .eq('id', userBId)
-      .maybeSingle();
+    enforceMessengerRateLimit(userAId, 'create_dm');
 
-    if (recipientErr) throw recipientErr;
+    const [recipientRows, actorRows, actorTenantsRes, recipientTenantsRes, convsARes] =
+      await Promise.all([
+        fetchUsersByIds([userBId]),
+        fetchUsersByIds([userAId]),
+        supabaseAdmin
+          .from('users_tenants')
+          .select('tenant_id')
+          .eq('user_id', userAId)
+          .eq('tenant_id', resolvedActorTenantId),
+        supabaseAdmin
+          .from('users_tenants')
+          .select('tenant_id, is_primary')
+          .eq('user_id', userBId),
+        supabaseAdmin
+          .from('conversation_participants')
+          .select('conversation_id')
+          .eq('user_id', userAId),
+      ]);
+
+    const actor = actorRows[0];
+    if (!actor) {
+      throw new MessengerError('Sender account not available for messaging', 403);
+    }
+    const effectiveActorRole = actorRole || actor.role;
+    assertNotSuperAdmin(effectiveActorRole);
+    assertNotSuperAdmin(actor.role);
+
+    if (!(actorTenantsRes.data || []).some((t: any) => t.tenant_id?.toLowerCase() === resolvedActorTenantId.toLowerCase())) {
+      throw new MessengerError('Cannot start a conversation outside your organization', 403);
+    }
+
+    const recipient = recipientRows[0];
     if (!recipient) {
+      // Distinguish deleted vs non-existent user cleanly without leaking cross-tenant details
+      const { data: rawRecipient } = await supabaseAdmin
+        .from('users')
+        .select('id')
+        .eq('id', userBId)
+        .maybeSingle();
+      if (rawRecipient) {
+        throw new MessengerError('Recipient account is not active for messaging', 403);
+      }
       throw new MessengerError('Recipient not found', 404);
     }
 
-    let effectiveActorRole = actorRole;
-    if (!effectiveActorRole) {
-      const { data: actor } = await supabaseAdmin
-        .from('users')
-        .select('role')
-        .eq('id', userAId)
-        .maybeSingle();
-      effectiveActorRole = actor?.role;
+    if (recipient.role === 'super_admin') {
+      throw new MessengerError('Super Admin accounts cannot be messaged', 403);
     }
 
-    // Role policy: trainees may only DM staff & administrators
+    // Role policy: trainees may only DM staff & local administrators
     if (effectiveActorRole === 'trainee' && recipient.role === 'trainee') {
       throw new MessengerError(
         'Trainees can only send direct messages to staff and administrators',
@@ -1453,46 +2017,31 @@ export class MessengerService {
       );
     }
 
-    const isActorSuperAdmin = effectiveActorRole === 'super_admin';
-    const isRecipientSuperAdmin = recipient.role === 'super_admin';
-    const resolvedActorTenantId = resolveTenantId(tenantId);
-
-    // Fetch recipient tenant associations and existing userA conversations in parallel
-    const [recipientTenantsRes, convsARes] = await Promise.all([
-      supabaseAdmin
-        .from('users_tenants')
-        .select('tenant_id, is_primary')
-        .eq('user_id', userBId),
-      supabaseAdmin
-        .from('conversation_participants')
-        .select('conversation_id')
-        .eq('user_id', userAId),
-    ]);
-
     const recipientTenantList = (recipientTenantsRes.data || []) as Array<{
       tenant_id: string;
       is_primary?: boolean;
     }>;
 
-    if (!isActorSuperAdmin && !isRecipientSuperAdmin) {
-      const inSameTenant = recipientTenantList.some(
-        (t) => t.tenant_id?.toLowerCase() === resolvedActorTenantId.toLowerCase()
-      );
-      if (!inSameTenant) {
-        throw new MessengerError('Cannot start a conversation with a user outside your organization', 403);
-      }
+    const inSameTenant = recipientTenantList.some(
+      (t) => t.tenant_id?.toLowerCase() === resolvedActorTenantId.toLowerCase()
+    );
+    if (!inSameTenant) {
+      throw new MessengerError('Cannot start a conversation with a user outside your organization', 403);
     }
 
-    // If recipient is a trainee, verify active & approved trainee status
+    // If recipient is a trainee, verify active & approved trainee status inside the same tenant
     if (recipient.role === 'trainee') {
-      const traineeMap = await resolveTraineesForUsers([recipient as BasicUserRecord]);
+      const traineeMap = await resolveTraineesForUsers(
+        [recipient as BasicUserRecord],
+        resolvedActorTenantId
+      );
       const recipientTrainee = traineeMap.get(recipient.id);
       if (!isActiveApprovedTrainee(recipientTrainee)) {
         throw new MessengerError('This trainee account is not active for messaging', 403);
       }
     }
 
-    // Check ALL shared conversations for an existing 'direct' conversation (chunked for 500+ thread safety)
+    // Check shared conversations strictly within resolvedActorTenantId for an existing 'direct' conversation
     const convsA = convsARes.data;
     if (convsA && convsA.length > 0) {
       const convIdsA = convsA.map((c) => c.conversation_id);
@@ -1515,6 +2064,7 @@ export class MessengerService {
             const { data } = await supabaseAdmin
               .from('conversations')
               .select('id, last_message_at')
+              .eq('tenant_id', resolvedActorTenantId)
               .in('id', convChunk)
               .eq('type', 'direct')
               .order('last_message_at', { ascending: false })
@@ -1536,18 +2086,10 @@ export class MessengerService {
       }
     }
 
-    // Determine valid UUID tenant_id for the new direct conversation
-    let conversationTenantId = resolvedActorTenantId;
-    if (isActorSuperAdmin) {
-      const primaryRecipientTenant =
-        recipientTenantList.find((t) => t.is_primary) || recipientTenantList[0];
-      conversationTenantId = resolveTenantId(primaryRecipientTenant?.tenant_id);
-    }
-
     const { data: newConv, error } = await supabaseAdmin
       .from('conversations')
       .insert({
-        tenant_id: conversationTenantId,
+        tenant_id: resolvedActorTenantId,
         type: 'direct',
       })
       .select('id')
@@ -1563,7 +2105,6 @@ export class MessengerService {
     ]);
 
     if (partInsertErr) {
-      // Roll back orphaned conversation row
       await supabaseAdmin.from('conversations').delete().eq('id', newConv.id);
       throw partInsertErr;
     }
@@ -1572,41 +2113,21 @@ export class MessengerService {
   }
 
   /**
-   * Get list of contacts user is authorized to DM:
-   * - Trainees: tenant staff + super admins (no other trainees)
-   * - Tenant Staff / Local Admin: tenant staff + super admins + active approved tenant trainees
-   * - Super Admin: active users across all active tenants + other super admins (excluding orphans/deleted)
+   * Get list of contacts user is authorized to DM within their tenant:
+   * - Trainees: tenant staff & local admins only (zero other trainees, zero super_admin)
+   * - Tenant Staff / Local Admin: tenant staff, local admins & active approved tenant trainees (zero super_admin)
+   * - Super Admin: blocked (403)
    */
   static async getAvailableContacts(userId: string, tenantId: string, role: string) {
-    const isSuperAdmin = role === 'super_admin';
-    const resolvedTenantId = resolveTenantId(tenantId);
+    assertNotSuperAdmin(role);
+    const resolvedTenantId = requireMessengerTenantId(tenantId);
 
-    let tenantMemberIds: string[] = [];
-    if (isSuperAdmin) {
-      const activeTenantIds = await fetchActiveTenantIds();
-      if (activeTenantIds.length > 0) {
-        const { data: allMembers, error } = await supabaseAdmin
-          .from('users_tenants')
-          .select('user_id')
-          .in('tenant_id', activeTenantIds);
-        if (error) throw error;
-        tenantMemberIds = Array.from(
-          new Set((allMembers || []).map((r: any) => r.user_id).filter(Boolean))
-        );
-      }
-    } else {
-      tenantMemberIds = await fetchTenantMemberUserIds(resolvedTenantId);
-    }
+    const tenantMemberIds = await fetchTenantMemberUserIds(resolvedTenantId);
+    const tenantUsers = await fetchUsersByIds(tenantMemberIds);
 
-    const [tenantUsers, superAdminUsers] = await Promise.all([
-      fetchUsersByIds(tenantMemberIds),
-      fetchSuperAdminUsers(),
-    ]);
-
-    // Merge unique candidates excluding self
     const candidateMap = new Map<string, BasicUserRecord>();
-    for (const u of [...tenantUsers, ...superAdminUsers]) {
-      if (u.id && u.id !== userId) {
+    for (const u of tenantUsers) {
+      if (u.id && u.id !== userId && u.role !== 'super_admin') {
         candidateMap.set(u.id, u);
       }
     }
@@ -1616,25 +2137,23 @@ export class MessengerService {
 
     if (role === 'trainee') {
       allowedUsers = candidates.filter((u) =>
-        ALL_STAFF_AND_ADMIN_ROLES.includes(u.role as (typeof ALL_STAFF_AND_ADMIN_ROLES)[number])
+        STAFF_ROLES.includes(u.role as (typeof STAFF_ROLES)[number])
       );
     } else {
-      const traineeMap = await resolveTraineesForUsers(candidates);
+      const traineeMap = await resolveTraineesForUsers(candidates, resolvedTenantId);
       allowedUsers = candidates.filter((u) => {
         if (u.role === 'trainee') {
           return isActiveApprovedTrainee(traineeMap.get(u.id));
         }
-        return ALL_STAFF_AND_ADMIN_ROLES.includes(
-          u.role as (typeof ALL_STAFF_AND_ADMIN_ROLES)[number]
-        );
+        return STAFF_ROLES.includes(u.role as (typeof STAFF_ROLES)[number]);
       });
     }
 
     const userIds = allowedUsers.map((u) => u.id);
-    const details = await resolveUserDetails(userIds);
+    const details = await resolveUserDetails(userIds, { tenantId: resolvedTenantId });
     const contactList = Object.values(details);
 
-    // Sort contacts: staff & admins first, then alphabetical by display name
+    // Sort contacts: staff & local admins first, then alphabetical by display name
     return contactList.sort((a, b) => {
       const aIsStaff = a.role !== 'trainee';
       const bIsStaff = b.role !== 'trainee';

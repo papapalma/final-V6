@@ -4,10 +4,18 @@ import path from 'path';
 import crypto from 'crypto';
 import { handleOptionsRequest, corsResponse } from '@/middleware/cors';
 import { requireAuthAsync } from '@/middleware/auth';
-import { MessengerService, MessengerError, resolveTenantId } from '@/services/messengerService';
+import {
+  MessengerService,
+  MessengerError,
+  assertNotSuperAdmin,
+  enforceMessengerRateLimit,
+  getPrivateAttachmentAbsolutePath,
+  MAX_ATTACHMENT_NAME_LENGTH,
+  validateAttachmentMagicBytes,
+} from '@/services/messengerService';
+import { maybeEncrypt } from '@/lib/fileEncryption';
 import { logger } from '@/utils/logger';
 import { errorResponse, successResponse } from '@/utils/responses';
-import { UPLOAD_BASE_DIR, UPLOAD_URL_PREFIX } from '@/lib/fileStorage';
 
 const ALLOWED_IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.gif', '.webp']);
 const ALLOWED_DOCUMENT_EXTENSIONS = new Set(['.pdf', '.doc', '.docx', '.xls', '.xlsx', '.txt']);
@@ -19,7 +27,7 @@ export function OPTIONS(request: NextRequest) {
 
 /**
  * POST /api/messages/upload
- * Upload image or document attachment for messenger
+ * Upload a private conversation-scoped image or document attachment outside public/.
  */
 export async function POST(request: NextRequest) {
   try {
@@ -28,14 +36,22 @@ export async function POST(request: NextRequest) {
       return corsResponse(auth.error, request);
     }
 
-    const { userId, tenantId } = auth.user;
+    const { userId, tenantId, role } = auth.user;
+    assertNotSuperAdmin(role);
+    enforceMessengerRateLimit(userId, 'upload');
+
     const formData = await request.formData();
     const file = formData.get('file') as File | null;
-    const conversationId = formData.get('conversationId');
+    const rawConversationId = formData.get('conversationId');
 
     if (!file) {
       return corsResponse(errorResponse('No file provided', 400), request);
     }
+
+    if (typeof rawConversationId !== 'string' || !rawConversationId.trim()) {
+      return corsResponse(errorResponse('conversationId is required for message attachments', 400), request);
+    }
+    const conversationId = rawConversationId.trim();
 
     // Size limit: 15MB
     const maxSizeBytes = 15 * 1024 * 1024;
@@ -54,42 +70,57 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Resolve a valid UUID tenant directory (handles super_admin 'platform' tenantId)
-    let storageTenantId: string;
-    if (typeof conversationId === 'string' && conversationId.trim()) {
-      storageTenantId = await MessengerService.getAuthorizedConversationTenantId(
-        conversationId.trim(),
-        userId
+    // Verify conversation membership and fail-closed tenant isolation before reading/saving bytes
+    const storageTenantId = await MessengerService.getAuthorizedConversationTenantId(
+      conversationId,
+      userId,
+      tenantId,
+      role
+    );
+
+    const rawBuffer = Buffer.from(await file.arrayBuffer());
+    const magicCheck = validateAttachmentMagicBytes(rawBuffer, ext);
+    if (!magicCheck.valid) {
+      return corsResponse(
+        errorResponse('File content does not match the declared file format', 400),
+        request
       );
-    } else {
-      storageTenantId = resolveTenantId(tenantId);
     }
 
-    const buffer = Buffer.from(await file.arrayBuffer());
-    const isImage = ALLOWED_IMAGE_EXTENSIONS.has(ext) && file.type.startsWith('image/');
+    const isImage = ALLOWED_IMAGE_EXTENSIONS.has(ext) && magicCheck.kind === 'image';
     const safeType: 'image' | 'file' = isImage ? 'image' : 'file';
 
-    const tenantUploadDir = path.join(UPLOAD_BASE_DIR, storageTenantId, 'messenger');
-    await fs.mkdir(tenantUploadDir, { recursive: true });
+    const uniqueName = `${Date.now()}-${crypto.randomBytes(8).toString('hex')}${ext}`;
+    const absolutePath = getPrivateAttachmentAbsolutePath(
+      storageTenantId,
+      conversationId,
+      uniqueName
+    );
+    await fs.mkdir(path.dirname(absolutePath), { recursive: true });
+    await fs.writeFile(absolutePath, maybeEncrypt(rawBuffer));
 
-    const uniqueName = `${Date.now()}-${crypto.randomBytes(6).toString('hex')}${ext}`;
-    const filePath = path.join(tenantUploadDir, uniqueName);
-    await fs.writeFile(filePath, buffer);
+    const cleanName = path
+      .basename(file.name)
+      .replace(/[\r\n\t\x00-\x1f]/g, '')
+      .trim()
+      .slice(0, MAX_ATTACHMENT_NAME_LENGTH);
 
-    const publicUrl = `${UPLOAD_URL_PREFIX}/${storageTenantId}/messenger/${uniqueName}`;
+    const privateUrl = `/api/messages/${conversationId}/attachments/${uniqueName}`;
 
     return corsResponse(
       successResponse({
-        url: publicUrl,
+        url: privateUrl,
         type: safeType,
-        name: file.name,
+        name: cleanName || uniqueName,
         size: file.size,
       }),
       request
     );
   } catch (error: any) {
     logger.error('Error uploading message attachment', { error });
-    const status = error instanceof MessengerError ? error.statusCode : 500;
-    return corsResponse(errorResponse(error.message || 'Failed to upload attachment', status), request);
+    const isMessengerErr = error instanceof MessengerError;
+    const status = isMessengerErr ? error.statusCode : 500;
+    const message = isMessengerErr ? error.message : 'Failed to upload attachment';
+    return corsResponse(errorResponse(message, status), request);
   }
 }

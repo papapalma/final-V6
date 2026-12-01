@@ -22,6 +22,16 @@ import { logger } from '@/utils/logger';
 // Types
 // ============================================================================
 
+const IN_QUERY_CHUNK_SIZE = 200;
+
+function chunkArray<T>(items: T[], chunkSize: number = IN_QUERY_CHUNK_SIZE): T[][] {
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += chunkSize) {
+    chunks.push(items.slice(i, i + chunkSize));
+  }
+  return chunks;
+}
+
 export interface StoredSubscriptionPayload {
   endpoint: string;
   keys: {
@@ -359,31 +369,35 @@ export async function sendPushNotificationToTargets(
     const matchedById = new Map<string, PushSubscriptionRow>();
 
     if (userIds.length > 0) {
-      const { data: byUser, error: uErr } = await supabaseAdmin
-        .from('push_subscriptions')
-        .select('id, tenant_id, user_id, trainee_id, subscription, created_at, updated_at')
-        .eq('tenant_id', tenantId)
-        .in('user_id', userIds);
-      if (uErr) {
-        logger.error('[PUSH] Failed fetching subscriptions by user_id', { error: uErr, tenantId });
-      } else {
-        for (const r of (byUser || []) as PushSubscriptionRow[]) {
-          matchedById.set(r.id, r);
+      for (const userIdChunk of chunkArray(userIds)) {
+        const { data: byUser, error: uErr } = await supabaseAdmin
+          .from('push_subscriptions')
+          .select('id, tenant_id, user_id, trainee_id, subscription, created_at, updated_at')
+          .eq('tenant_id', tenantId)
+          .in('user_id', userIdChunk);
+        if (uErr) {
+          logger.error('[PUSH] Failed fetching subscriptions by user_id', { error: uErr, tenantId });
+        } else {
+          for (const r of (byUser || []) as PushSubscriptionRow[]) {
+            matchedById.set(r.id, r);
+          }
         }
       }
     }
 
     if (traineeIds.length > 0) {
-      const { data: byTrainee, error: tErr } = await supabaseAdmin
-        .from('push_subscriptions')
-        .select('id, tenant_id, user_id, trainee_id, subscription, created_at, updated_at')
-        .eq('tenant_id', tenantId)
-        .in('trainee_id', traineeIds);
-      if (tErr) {
-        logger.error('[PUSH] Failed fetching subscriptions by trainee_id', { error: tErr, tenantId });
-      } else {
-        for (const r of (byTrainee || []) as PushSubscriptionRow[]) {
-          matchedById.set(r.id, r);
+      for (const traineeIdChunk of chunkArray(traineeIds)) {
+        const { data: byTrainee, error: tErr } = await supabaseAdmin
+          .from('push_subscriptions')
+          .select('id, tenant_id, user_id, trainee_id, subscription, created_at, updated_at')
+          .eq('tenant_id', tenantId)
+          .in('trainee_id', traineeIdChunk);
+        if (tErr) {
+          logger.error('[PUSH] Failed fetching subscriptions by trainee_id', { error: tErr, tenantId });
+        } else {
+          for (const r of (byTrainee || []) as PushSubscriptionRow[]) {
+            matchedById.set(r.id, r);
+          }
         }
       }
     }
@@ -408,6 +422,85 @@ export async function sendPushNotificationToTargets(
 }
 
 /**
+ * Send a push notification to all users matching one or more roles within a tenant.
+ * Queries both `users_tenants` (multi-tenant) and `users.tenant_id` (single-tenant)
+ * and deduplicates user IDs before delivery.
+ */
+export async function sendPushNotificationToRoles(
+  tenantId: string,
+  roles: string[],
+  payload: PushNotificationPayload,
+  options?: { excludeUserIds?: string[] }
+): Promise<BatchPushResult> {
+  try {
+    const roleSet = new Set(roles.filter(Boolean));
+    if (!tenantId || roleSet.size === 0) {
+      return { sent: 0, failed: 0, removed: 0, results: [] };
+    }
+
+    const excluded = new Set((options?.excludeUserIds || []).filter(Boolean));
+    const userIdSet = new Set<string>();
+
+    const [tenantUsersRes, directUsersRes] = await Promise.all([
+      supabaseAdmin
+        .from('users_tenants')
+        .select('user_id, user:users!inner(id, role)')
+        .eq('tenant_id', tenantId),
+      supabaseAdmin
+        .from('users')
+        .select('id, role')
+        .eq('tenant_id', tenantId),
+    ]);
+
+    if (tenantUsersRes.error) {
+      logger.error('[PUSH] Error fetching tenant role memberships', {
+        error: tenantUsersRes.error,
+        tenantId,
+      });
+    } else {
+      for (const row of (tenantUsersRes.data || []) as any[]) {
+        const joinedUser = Array.isArray(row.user) ? row.user[0] : row.user;
+        const uid = row.user_id || joinedUser?.id;
+        const role = joinedUser?.role;
+        if (uid && role && roleSet.has(role) && !excluded.has(uid)) {
+          userIdSet.add(uid);
+        }
+      }
+    }
+
+    if (directUsersRes.error) {
+      logger.error('[PUSH] Error fetching direct tenant users by role', {
+        error: directUsersRes.error,
+        tenantId,
+      });
+    } else {
+      for (const row of (directUsersRes.data || []) as any[]) {
+        if (row?.id && row.role && roleSet.has(row.role) && !excluded.has(row.id)) {
+          userIdSet.add(row.id);
+        }
+      }
+    }
+
+    if (userIdSet.size === 0) {
+      return { sent: 0, failed: 0, removed: 0, results: [] };
+    }
+
+    return sendPushNotificationToTargets(
+      tenantId,
+      { userIds: Array.from(userIdSet) },
+      payload
+    );
+  } catch (error: any) {
+    logger.error('[PUSH] Multi-role batch delivery error', {
+      error: error?.message,
+      tenantId,
+      roles,
+    });
+    return { sent: 0, failed: 0, removed: 0, results: [] };
+  }
+}
+
+/**
  * Send a push notification to all users with a specific role in a tenant.
  */
 export async function sendPushNotificationToRole(
@@ -415,22 +508,52 @@ export async function sendPushNotificationToRole(
   role: string,
   payload: PushNotificationPayload
 ): Promise<BatchPushResult> {
-  try {
-    const { data: tenantUsers, error: fetchError } = await supabaseAdmin
-      .from('users_tenants')
-      .select('user_id, user:users!inner(id, role)')
-      .eq('tenant_id', tenantId)
-      .eq('user.role', role);
+  return sendPushNotificationToRoles(tenantId, [role], payload);
+}
 
-    if (fetchError) {
-      logger.error('[PUSH] Error fetching users by role', { error: fetchError, tenantId, role });
+/**
+ * Send a push notification to all subscribed users within a tenant (e.g., announcements).
+ */
+export async function sendPushNotificationToTenant(
+  tenantId: string,
+  payload: PushNotificationPayload,
+  options?: { excludeUserIds?: string[] }
+): Promise<BatchPushResult> {
+  try {
+    if (!tenantId) {
       return { sent: 0, failed: 0, removed: 0, results: [] };
     }
 
-    const userIds = (tenantUsers || []).map((r: any) => r.user_id).filter(Boolean);
-    return sendPushNotificationToTargets(tenantId, { userIds }, payload);
+    const excluded = new Set((options?.excludeUserIds || []).filter(Boolean));
+    const { data: rows, error: fetchError } = await supabaseAdmin
+      .from('push_subscriptions')
+      .select('id, tenant_id, user_id, trainee_id, subscription, created_at, updated_at')
+      .eq('tenant_id', tenantId);
+
+    if (fetchError) {
+      logger.error('[PUSH] Error fetching tenant subscriptions', { error: fetchError, tenantId });
+      return { sent: 0, failed: 0, removed: 0, results: [] };
+    }
+
+    const activeRows = ((rows || []) as PushSubscriptionRow[]).filter((row) => {
+      if (row.user_id && excluded.has(row.user_id)) return false;
+      const parsed = parseStoredSubscription(row.subscription);
+      return Boolean(parsed && parsed.isActive !== false);
+    });
+
+    if (activeRows.length === 0) {
+      return { sent: 0, failed: 0, removed: 0, results: [] };
+    }
+
+    const results = await Promise.all(
+      activeRows.map((row) => deliverToSubscriptionRow(row, payload))
+    );
+    return summarizeResults(results);
   } catch (error: any) {
-    logger.error('[PUSH] Role-based batch delivery error', { error: error?.message, tenantId, role });
+    logger.error('[PUSH] Tenant broadcast delivery error', {
+      error: error?.message,
+      tenantId,
+    });
     return { sent: 0, failed: 0, removed: 0, results: [] };
   }
 }
@@ -462,17 +585,21 @@ export async function cleanupExpiredSubscriptions(tenantId?: string): Promise<nu
 
     if (inactiveIds.length === 0) return 0;
 
-    const { error: deleteError } = await supabaseAdmin
-      .from('push_subscriptions')
-      .delete()
-      .in('id', inactiveIds);
+    let deletedCount = 0;
+    for (const idChunk of chunkArray(inactiveIds)) {
+      const { error: deleteError } = await supabaseAdmin
+        .from('push_subscriptions')
+        .delete()
+        .in('id', idChunk);
 
-    if (deleteError) {
-      logger.error('[PUSH] Error deleting inactive subscriptions', { error: deleteError });
-      return 0;
+      if (deleteError) {
+        logger.error('[PUSH] Error deleting inactive subscriptions', { error: deleteError });
+      } else {
+        deletedCount += idChunk.length;
+      }
     }
 
-    return inactiveIds.length;
+    return deletedCount;
   } catch (error: any) {
     logger.error('[PUSH] Cleanup error', { error: error?.message });
     return 0;

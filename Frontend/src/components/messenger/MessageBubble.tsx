@@ -11,6 +11,7 @@ import {
   Loader2,
   ImageOff,
   Check,
+  CheckCheck,
   Clock,
   AlertCircle,
   RotateCcw,
@@ -33,6 +34,7 @@ interface MessageBubbleProps {
   onStartDM?: (userId: string) => void;
   onRetry?: (clientKey: string) => void;
   showAvatar?: boolean;
+  isSeen?: boolean;
 }
 
 export const MessageBubble: React.FC<MessageBubbleProps> = ({
@@ -42,6 +44,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
   onStartDM,
   onRetry,
   showAvatar = true,
+  isSeen = false,
 }) => {
   const [isUnsending, setIsUnsending] = useState(false);
   const [imageBlobUrl, setImageBlobUrl] = useState<string | null>(null);
@@ -330,6 +333,8 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                       <Clock className="size-2.5 opacity-80" aria-label="Sending" />
                     ) : isFailed ? (
                       <AlertCircle className="size-3 text-red-200" aria-label="Failed to send" />
+                    ) : isSeen ? (
+                      <CheckCheck className="size-3.5 text-sky-200" aria-label="Seen" />
                     ) : (
                       <Check className="size-3 opacity-90" aria-label="Sent" />
                     )}

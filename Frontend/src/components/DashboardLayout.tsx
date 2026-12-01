@@ -13,7 +13,8 @@ import { TraineeMessengerDrawer } from './messenger/TraineeMessengerDrawer';
 import { getRoleDisplayName, getRoleBadgeColor } from '../utils/roles';
 import { ATTENDANCE_PIN_EVENT, isDashboardAttendancePinned } from '../utils/attendancePin';
 import { Button } from './ui/button';
-import { Avatar, AvatarFallback } from './ui/avatar';
+import { Avatar, AvatarImage, AvatarFallback } from './ui/avatar';
+import { getFileUrl } from '../services/api';
 import { Badge } from './ui/badge';
 import { NotificationBadge, formatBadgeAriaLabel } from './ui/notification-badge';
 import OverdueBellNotification from './OverdueBellNotification';
@@ -124,7 +125,6 @@ const NAVIGATION_ARRAYS = {
   superAdmin: [
     { name: 'Dashboard', labelKey: 'nav.dashboard', href: '/super-admin', icon: ActivityIcon },
     { name: 'Reports', labelKey: 'nav.reports', href: '/super-admin/reports', icon: BarChart3 },
-    { name: 'Messenger', labelKey: 'nav.messenger', href: '/messages', icon: MessageSquare },
     { name: 'Activity Logs', labelKey: 'nav.activityLogs', href: '/activity-logs', icon: Activity },
     { name: 'Extension Requests', labelKey: 'nav.extensionRequests', href: '/extension-requests', icon: ClipboardList },
     { name: 'Account', labelKey: 'nav.account', href: '/super-admin/accounts', icon: UserCog },
@@ -315,53 +315,80 @@ const NavItemComponent = memo(({ item, isActive, isChildActive, onToggle, openDr
 });
 NavItemComponent.displayName = 'NavItemComponent';
 
+function getUserDisplayName(user?: { displayName?: string; name?: string } | null): string {
+  return (user?.displayName?.trim() || user?.name?.trim() || '').trim();
+}
+
+function getUserInitials(user?: { displayName?: string; name?: string } | null): string {
+  const label = getUserDisplayName(user);
+  if (!label) return 'U';
+  const parts = label.split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) {
+    return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+  }
+  return label.charAt(0).toUpperCase();
+}
+
 // Memoized User Profile Section
-const UserProfileSection = memo(({ user, isDark, toggleTheme, language, toggleLanguage, t, openLogoutDialog }: any) => (
-  <div className="border-t border-border pt-4">
-    <DropdownMenu>
-      <DropdownMenuTrigger asChild>
-        <button className="ds-nav-item flex w-full items-center gap-3 rounded-lg px-2.5 py-2 hover:bg-muted transition-colors">
-          <Avatar className="size-8 border border-border">
-            <AvatarFallback className="bg-primary/10 text-primary font-bold text-xs">
-              {user?.name?.charAt(0) || 'U'}
-            </AvatarFallback>
-          </Avatar>
-          <div className="flex-1 text-left min-w-0">
-            <p className="text-xs font-semibold text-foreground truncate">{user?.name}</p>
-            <div className="flex items-center gap-1 mt-0.5">
-              <Badge className={`text-[10px] px-1.5 py-0 font-medium ${user ? getRoleBadgeColor(user.role) : ''}`}>
-                {user ? getRoleDisplayName(user.role, language) : t('roles.userFallback')}
-              </Badge>
+const UserProfileSection = memo(({ user, isDark, toggleTheme, language, toggleLanguage, t, openLogoutDialog }: any) => {
+  const displayName = getUserDisplayName(user);
+  const initials = getUserInitials(user);
+  const avatarSrc = user?.avatar ? getFileUrl(user.avatar) : '';
+
+  return (
+    <div className="border-t border-border pt-4">
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <button className="ds-nav-item flex w-full items-center gap-3 rounded-lg px-2.5 py-2 hover:bg-muted transition-colors">
+            <Avatar className="size-8 border border-border">
+              {avatarSrc && (
+                <AvatarImage
+                  src={avatarSrc}
+                  alt={displayName || t('roles.userFallback')}
+                  className="transition-opacity duration-150 ease-out motion-reduce:transition-none"
+                />
+              )}
+              <AvatarFallback className="bg-primary/10 text-primary font-bold text-xs">
+                {initials}
+              </AvatarFallback>
+            </Avatar>
+            <div className="flex-1 text-left min-w-0">
+              <p className="text-xs font-semibold text-foreground truncate">{displayName}</p>
+              <div className="flex items-center gap-1 mt-0.5">
+                <Badge className={`text-[10px] px-1.5 py-0 font-medium ${user ? getRoleBadgeColor(user.role) : ''}`}>
+                  {user ? getRoleDisplayName(user.role, language) : t('roles.userFallback')}
+                </Badge>
+              </div>
             </div>
-          </div>
-        </button>
-      </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="w-56">
-        <DropdownMenuLabel>{t('nav.myAccount')}</DropdownMenuLabel>
-        <DropdownMenuSeparator />
-        <DropdownMenuItem asChild>
-          <Link to="/settings" className="flex items-center cursor-pointer">
-            <Settings className="mr-2 size-4" />
-            {t('nav.settings')}
-          </Link>
-        </DropdownMenuItem>
-        <DropdownMenuItem onClick={toggleLanguage}>
-          <Globe className="mr-2 size-4" />
-          {language === 'en' ? t('nav.quickSwitchToFilipino') : t('nav.quickSwitchToEnglish')}
-        </DropdownMenuItem>
-        <DropdownMenuItem onClick={toggleTheme}>
-          {isDark ? <Sun className="mr-2 size-4" /> : <Moon className="mr-2 size-4" />}
-          {isDark ? t('nav.lightMode') : t('nav.darkMode')}
-        </DropdownMenuItem>
-        <DropdownMenuSeparator />
-        <DropdownMenuItem onClick={openLogoutDialog}>
-          <LogOut className="mr-2 size-4" />
-          {t('nav.logOut')}
-        </DropdownMenuItem>
-      </DropdownMenuContent>
-    </DropdownMenu>
-  </div>
-));
+          </button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end" className="w-56">
+          <DropdownMenuLabel>{t('nav.myAccount')}</DropdownMenuLabel>
+          <DropdownMenuSeparator />
+          <DropdownMenuItem asChild>
+            <Link to="/settings" className="flex items-center cursor-pointer">
+              <Settings className="mr-2 size-4" />
+              {t('nav.settings')}
+            </Link>
+          </DropdownMenuItem>
+          <DropdownMenuItem onClick={toggleLanguage}>
+            <Globe className="mr-2 size-4" />
+            {language === 'en' ? t('nav.quickSwitchToFilipino') : t('nav.quickSwitchToEnglish')}
+          </DropdownMenuItem>
+          <DropdownMenuItem onClick={toggleTheme}>
+            {isDark ? <Sun className="mr-2 size-4" /> : <Moon className="mr-2 size-4" />}
+            {isDark ? t('nav.lightMode') : t('nav.darkMode')}
+          </DropdownMenuItem>
+          <DropdownMenuSeparator />
+          <DropdownMenuItem onClick={openLogoutDialog}>
+            <LogOut className="mr-2 size-4" />
+            {t('nav.logOut')}
+          </DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>
+    </div>
+  );
+});
 UserProfileSection.displayName = 'UserProfileSection';
 
 // Main DashboardLayout Component
@@ -559,10 +586,27 @@ export default function DashboardLayout({ children, title }: DashboardLayoutProp
     return filteredNavigation;
   }, [filteredNavigation]);
 
-  const mobileMenuItems = useMemo(
-    () => mobileNavigation.flatMap((item) => item.children || [item]),
-    [mobileNavigation]
-  );
+  // Trainee mobile bottom bar omits Messenger (handled by floating FAB) and Profile
+  // (moved into the top-right account menu), leaving Settings as a standalone tab.
+  const mobileMenuItems = useMemo(() => {
+    if (user?.role === 'trainee') {
+      const traineeMobile: NavItem[] = [
+        { name: 'Dashboard', labelKey: 'nav.dashboard', href: '/trainee/dashboard', icon: LayoutDashboard },
+        ...(traineeAttendancePinned
+          ? [{ name: 'Attendance', href: '/trainee/attendance', icon: Calendar }]
+          : []),
+        { name: 'Programs', labelKey: 'nav.programs', href: '/trainee/programs', icon: GraduationCap },
+        { name: 'Applications', labelKey: 'nav.applications', href: '/trainee/applications', icon: ClipboardList },
+        { name: 'Settings', labelKey: 'nav.settings', href: '/settings', icon: Settings },
+      ];
+      return traineeMobile;
+    }
+    return mobileNavigation.flatMap((item) => item.children || [item]);
+  }, [user?.role, traineeAttendancePinned, mobileNavigation]);
+
+  const userDisplayName = getUserDisplayName(user);
+  const userInitials = getUserInitials(user);
+  const userAvatarSrc = user?.avatar ? getFileUrl(user.avatar) : '';
 
   return (
     <div className="min-h-screen overflow-x-hidden bg-background ds-shell">
@@ -636,7 +680,7 @@ export default function DashboardLayout({ children, title }: DashboardLayoutProp
         return (
           <nav
             aria-label={t('nav.mobileNavAria')}
-            className={`${!isAuthReady ? 'hidden' : 'lg:hidden fixed'} bottom-0 left-0 right-0 z-50 border-t border-border bg-card shadow-lg transition-transform duration-300 ease-[cubic-bezier(0.32,0.72,0,1)] motion-reduce:transition-none no-print ${
+            className={`${!isAuthReady ? 'hidden' : 'lg:hidden fixed'} ds-bottom-nav bottom-0 left-0 right-0 z-50 border-t border-border/80 shadow-lg transition-transform duration-300 ease-[cubic-bezier(0.32,0.72,0,1)] motion-reduce:transition-none no-print ${
               showBottomNav ? 'translate-y-0' : 'translate-y-full'
             }`}
           >
@@ -674,12 +718,19 @@ export default function DashboardLayout({ children, title }: DashboardLayoutProp
                     key={item.name}
                     to={item.href || '#'}
                     aria-label={mobileItemAriaLabel}
-                    className={`relative flex min-w-0 flex-1 flex-col items-center justify-center gap-1 px-1 py-2 text-[10px] transition-[color,transform] duration-150 ease-out active:scale-[0.97] motion-reduce:active:scale-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring ${
+                    aria-current={isCurrentActive ? 'page' : undefined}
+                    className={`relative flex min-h-11 min-w-0 flex-1 flex-col items-center justify-center gap-1 px-2 py-2 text-[10px] leading-tight transition-[color,transform] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.97] motion-reduce:active:scale-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring ${
                       isCurrentActive
                         ? 'text-primary font-semibold'
                         : 'text-muted-foreground hover:text-foreground'
                     }`}
                   >
+                    {isCurrentActive && (
+                      <span
+                        aria-hidden="true"
+                        className="absolute top-0 left-1/2 h-0.5 w-8 -translate-x-1/2 rounded-full bg-primary"
+                      />
+                    )}
                     <div className="relative">
                       <item.icon className="size-5" />
                       <NotificationBadge
@@ -779,7 +830,7 @@ export default function DashboardLayout({ children, title }: DashboardLayoutProp
       {/* Main Content */}
       <div className="lg:pl-64">
         {/* Top Bar - Height: h-16 (64px), z-index: z-30 */}
-        <div className="ds-topbar sticky top-0 z-30 flex h-16 min-w-0 shrink-0 items-center gap-x-3 border-b border-border bg-card px-3 shadow-sm sm:gap-x-6 sm:px-6 lg:px-8 no-print">
+        <div className="ds-topbar sticky top-0 z-30 flex h-16 min-w-0 shrink-0 items-center gap-x-3 border-b border-border/80 px-3 shadow-sm sm:gap-x-6 sm:px-6 lg:px-8 no-print">
           <div className="flex min-w-0 flex-1 gap-x-3 self-stretch lg:gap-x-6">
             <div className="flex min-w-0 flex-1 items-center">
               {title && (
@@ -812,44 +863,91 @@ export default function DashboardLayout({ children, title }: DashboardLayoutProp
               <div className="lg:hidden">
                 <DropdownMenu>
                   <DropdownMenuTrigger asChild>
-                    <Button variant="ghost" size="icon" aria-label={t('nav.openAccountMenuAria')} title={t('nav.accountTitle')}>
-                      <Avatar className="size-6">
-                        <AvatarFallback className="bg-primary text-primary-foreground text-xs">
-                          {user?.name?.charAt(0) || 'U'}
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      aria-label={t('nav.openAccountMenuAria')}
+                      title={t('nav.accountTitle')}
+                      className="size-11 rounded-full transition-transform duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] active:scale-[0.95] motion-reduce:active:scale-100"
+                    >
+                      <Avatar className="size-8 border border-border/80 ring-2 ring-primary/15">
+                        {userAvatarSrc && (
+                          <AvatarImage
+                            src={userAvatarSrc}
+                            alt={userDisplayName || t('roles.userFallback')}
+                            className="transition-opacity duration-150 ease-out motion-reduce:transition-none"
+                          />
+                        )}
+                        <AvatarFallback className="bg-primary text-primary-foreground text-xs font-semibold">
+                          {userInitials}
                         </AvatarFallback>
                       </Avatar>
                     </Button>
                   </DropdownMenuTrigger>
-                  <DropdownMenuContent align="end" className="w-56">
-                    <DropdownMenuLabel>
-                      <div className="flex flex-col space-y-1">
-                        <p className="text-sm font-medium leading-none">{user?.name}</p>
-                        <p className="text-xs leading-none text-muted-foreground">
-                          {user ? getRoleDisplayName(user.role, language) : t('roles.userFallback')}
-                        </p>
-                        {user?.tenantName && (
-                          <p className="text-xs leading-none text-primary mt-1">{user.tenantName}</p>
-                        )}
+                  <DropdownMenuContent
+                    align="end"
+                    sideOffset={8}
+                    className="w-64 origin-top-right rounded-xl border-border/80 bg-popover/95 p-1.5 shadow-lg backdrop-blur-xl duration-150"
+                  >
+                    <DropdownMenuLabel className="p-3">
+                      <div className="flex items-center gap-3">
+                        <Avatar className="size-10 shrink-0 border border-border">
+                          {userAvatarSrc && (
+                            <AvatarImage
+                              src={userAvatarSrc}
+                              alt={userDisplayName || t('roles.userFallback')}
+                              className="transition-opacity duration-150 ease-out motion-reduce:transition-none"
+                            />
+                          )}
+                          <AvatarFallback className="bg-primary text-primary-foreground text-xs font-semibold">
+                            {userInitials}
+                          </AvatarFallback>
+                        </Avatar>
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          <p className="truncate text-sm font-semibold leading-snug text-foreground">
+                            {userDisplayName}
+                          </p>
+                          <p className="truncate text-xs font-normal leading-normal text-muted-foreground">
+                            {user ? getRoleDisplayName(user.role, language) : t('roles.userFallback')}
+                          </p>
+                        </div>
                       </div>
+                      {user?.tenantName && (
+                        <p className="mt-2 truncate text-xs font-medium leading-snug text-primary">
+                          {user.tenantName}
+                        </p>
+                      )}
                     </DropdownMenuLabel>
-                    <DropdownMenuSeparator />
-                    <DropdownMenuItem asChild>
-                      <Link to="/settings" className="flex items-center cursor-pointer">
-                        <Settings className="mr-2 size-4" />
-                        {t('nav.settings')}
-                      </Link>
-                    </DropdownMenuItem>
-                    <DropdownMenuItem onClick={toggleLanguage}>
-                      <Globe className="mr-2 size-4" />
+                    <DropdownMenuSeparator className="my-1" />
+                    {user?.role === 'trainee' ? (
+                      <DropdownMenuItem asChild className="min-h-11 rounded-lg px-4 py-2.5 gap-3 cursor-pointer">
+                        <Link to="/trainee/profile" className="flex items-center">
+                          <User className="size-4 shrink-0" />
+                          {t('nav.profile')}
+                        </Link>
+                      </DropdownMenuItem>
+                    ) : (
+                      <DropdownMenuItem asChild className="min-h-11 rounded-lg px-4 py-2.5 gap-3 cursor-pointer">
+                        <Link to="/settings" className="flex items-center">
+                          <Settings className="size-4 shrink-0" />
+                          {t('nav.settings')}
+                        </Link>
+                      </DropdownMenuItem>
+                    )}
+                    <DropdownMenuItem onClick={toggleLanguage} className="min-h-11 rounded-lg px-4 py-2.5 gap-3 cursor-pointer">
+                      <Globe className="size-4 shrink-0" />
                       {language === 'en' ? t('nav.quickSwitchToFilipino') : t('nav.quickSwitchToEnglish')}
                     </DropdownMenuItem>
-                    <DropdownMenuItem onClick={toggleTheme}>
-                      {isDark ? <Sun className="mr-2 size-4" /> : <Moon className="mr-2 size-4" />}
+                    <DropdownMenuItem onClick={toggleTheme} className="min-h-11 rounded-lg px-4 py-2.5 gap-3 cursor-pointer">
+                      {isDark ? <Sun className="size-4 shrink-0" /> : <Moon className="size-4 shrink-0" />}
                       {isDark ? t('nav.lightMode') : t('nav.darkMode')}
                     </DropdownMenuItem>
-                    <DropdownMenuSeparator />
-                    <DropdownMenuItem onClick={openLogoutDialog} className="text-destructive focus:text-destructive">
-                      <LogOut className="mr-2 size-4" />
+                    <DropdownMenuSeparator className="my-1" />
+                    <DropdownMenuItem
+                      onClick={openLogoutDialog}
+                      className="min-h-11 rounded-lg px-4 py-2.5 gap-3 cursor-pointer text-destructive focus:text-destructive"
+                    >
+                      <LogOut className="size-4 shrink-0" />
                       {t('nav.logOut')}
                     </DropdownMenuItem>
                   </DropdownMenuContent>
@@ -871,7 +969,7 @@ export default function DashboardLayout({ children, title }: DashboardLayoutProp
         </div>
 
         {/* Page Content */}
-        <main className="min-w-0 pb-20 transition-all duration-300 lg:pb-8">
+        <main className="min-w-0 pb-[calc(5rem+env(safe-area-inset-bottom,0px))] transition-all duration-300 lg:pb-8">
           <div className="ds-page px-3 py-4 sm:px-6 sm:py-6 lg:px-8">
             {children}
           </div>
@@ -893,8 +991,8 @@ export default function DashboardLayout({ children, title }: DashboardLayoutProp
         </AlertDialogContent>
       </AlertDialog>
 
-      {/* Floating Messenger Drawer when not on dedicated /messages page */}
-      {location.pathname !== '/messages' && <TraineeMessengerDrawer />}
+      {/* Floating Messenger Drawer when not on dedicated /messages page (disabled for super_admin) */}
+      {location.pathname !== '/messages' && user?.role !== 'super_admin' && <TraineeMessengerDrawer />}
     </div>
   );
 }

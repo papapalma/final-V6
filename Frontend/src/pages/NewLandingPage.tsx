@@ -1,4 +1,4 @@
-import { Link, useLocation } from 'react-router-dom';
+import { Link, Navigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
 import { useBranding } from '../contexts/BrandingContext';
 import { useTheme } from '../contexts/ThemeContext';
@@ -200,7 +200,7 @@ const AnimatedCounter = ({ value, suffix = '' }: { value: number | string; suffi
 };
 
 export default function LandingPage() {
-  const { isAuthenticated } = useAuth();
+  const { isAuthenticated, user } = useAuth();
   const { applyBrandingContent } = useBranding();
   const { isDark, toggleTheme } = useTheme();
   const { programs: contextPrograms } = usePrograms();
@@ -413,6 +413,33 @@ export default function LandingPage() {
       setHeroImgLoaded(false);
     }
   }, [heroBackground]);
+
+  // Always redirect authenticated users straight to their role dashboard (browser & PWA)
+  if (isAuthenticated && user) {
+    let targetPath =
+      user.role === 'super_admin'
+        ? '/super-admin'
+        : user.role === 'trainee'
+          ? '/trainee/dashboard'
+          : '/dashboard';
+
+    try {
+      const pendingProgramId = localStorage.getItem('selected_program_id');
+      if (pendingProgramId) {
+        if (user.role === 'trainee') {
+          targetPath = `/programs/${pendingProgramId}/enroll`;
+        } else {
+          localStorage.removeItem('selected_program_id');
+          localStorage.removeItem('selected_program_tenant_id');
+          targetPath = `/programs/${pendingProgramId}`;
+        }
+      }
+    } catch {
+      // Ignore storage access errors and use default role dashboard
+    }
+
+    return <Navigate to={targetPath} replace />;
+  }
 
   return (
     <div className="min-h-screen bg-background text-foreground selection:bg-primary/20 selection:text-primary">

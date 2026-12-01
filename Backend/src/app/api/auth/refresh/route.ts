@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { supabaseAdmin } from '@/lib/supabase-admin';
-import { generateToken, extractTokenFromHeader, verifyToken } from '@/lib/auth';
+import { generateToken, extractTokenFromHeader, verifyTokenIgnoreExpiration } from '@/lib/auth';
 import { refreshTokenSchema } from '@/utils/validators';
 import { successResponse, unauthorizedResponse } from '@/utils/responses';
 import { withErrorHandler } from '@/middleware/errorHandler';
@@ -54,17 +54,33 @@ export const POST = withErrorHandler(async (request: NextRequest) => {
 
   let { data: user, error } = await supabaseAdmin
     .from('users')
-    .select('id, email, username, role, tenant_id, deleted_at')
+    .select('id, email, username, role, tenant_id, preferred_language, deleted_at')
     .eq('id', rotated.userId)
     .single();
 
-  if (error && isMissingDeletedAtColumnError(error)) {
+  if (
+    error &&
+    (isMissingDeletedAtColumnError(error) ||
+      error.code === '42703' ||
+      error.code === 'PGRST204' ||
+      error.message?.includes('preferred_language'))
+  ) {
+    const missingDeletedAt = isMissingDeletedAtColumnError(error);
+    const fallbackSelect = missingDeletedAt
+      ? 'id, email, username, role, tenant_id'
+      : 'id, email, username, role, tenant_id, deleted_at';
     const fallback = await supabaseAdmin
       .from('users')
-      .select('id, email, username, role, tenant_id')
+      .select(fallbackSelect)
       .eq('id', rotated.userId)
       .single();
-    user = fallback.data ? { ...fallback.data, deleted_at: null } : null;
+    user = fallback.data
+      ? {
+          ...(fallback.data as any),
+          preferred_language: (fallback.data as any).preferred_language ?? 'en',
+          deleted_at: missingDeletedAt ? null : (fallback.data as any).deleted_at ?? null,
+        }
+      : null;
     error = fallback.error;
   }
 
@@ -72,24 +88,22 @@ export const POST = withErrorHandler(async (request: NextRequest) => {
     return unauthorizedResponse('User not found');
   }
 
-  // Check role immutability - prevent privilege escalation (Req 6.3)
+  // Verify signature of previous access token (even if expired) to enforce role immutability
+  // and preserve the user's selected tenant in multi-tenant accounts (Req 6.3, 6.6).
   const authHeader = request.headers.get('authorization');
   const oldToken = extractTokenFromHeader(authHeader ?? undefined);
-  const decoded = oldToken ? verifyToken(oldToken) : null;
-  if (decoded && decoded.role !== user.role) {
-    logger.warn('Role mismatch detected in token refresh', { userId: user.id, oldRole: decoded.role, newRole: user.role });
+  const decoded = oldToken ? verifyTokenIgnoreExpiration(oldToken) : null;
+  const trustedPriorToken = decoded && decoded.userId === user.id ? decoded : null;
+
+  if (trustedPriorToken && trustedPriorToken.role !== user.role) {
+    logger.warn('Role mismatch detected in token refresh', { userId: user.id, oldRole: trustedPriorToken.role, newRole: user.role });
     
     // Task 20.2: Log role mismatch attempt as potential escalation
     try {
-      // Determine if this is an escalation attempt
       const escalationRoles = ['admin', 'coordinator', 'supervisor', 'staff_training_coordinator', 'staff_inventory_manager', 'local_admin', 'super_admin'];
-      const isEscalationAttempt = escalationRoles.includes(user.role) && !escalationRoles.includes(decoded.role);
+      const isEscalationAttempt = escalationRoles.includes(user.role) && !escalationRoles.includes(trustedPriorToken.role);
       
       const action = isEscalationAttempt ? 'role_escalation_attempt' : 'role_mismatch';
-      
-      const ip = request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || 
-                 request.headers.get('x-real-ip') || undefined;
-      const userAgent = request.headers.get('user-agent') || undefined;
       
       await activityLogService.logAction(
         user.id,
@@ -98,11 +112,11 @@ export const POST = withErrorHandler(async (request: NextRequest) => {
         user.id,
         {
           userId: user.id,
-          oldRole: decoded.role,
+          oldRole: trustedPriorToken.role,
           newRole: user.role,
           timestamp: new Date().toISOString(),
-          ip: ip,
-          userAgent: userAgent,
+          ip,
+          userAgent,
           reason: isEscalationAttempt ? 'Attempted privilege escalation' : 'Role changed between tokens',
           status: 'failure',
         },
@@ -116,12 +130,46 @@ export const POST = withErrorHandler(async (request: NextRequest) => {
     return unauthorizedResponse('Token refresh failed: role changed');
   }
 
+  // Resolve tenantId: preserve selected multi-tenant org if still an active member
+  let resolvedTenantId: string = user.role === 'super_admin' ? 'platform' : user.tenant_id;
+  let tenantName: string | undefined;
+
+  if (user.role !== 'super_admin') {
+    const priorTenantId = trustedPriorToken?.tenantId;
+    if (priorTenantId && priorTenantId !== 'platform' && priorTenantId !== user.tenant_id) {
+      const { data: membership } = await supabaseAdmin
+        .from('users_tenants')
+        .select('tenant_id')
+        .eq('user_id', user.id)
+        .eq('tenant_id', priorTenantId)
+        .maybeSingle();
+
+      if (membership?.tenant_id) {
+        const { data: priorTenant } = await supabaseAdmin
+          .from('tenants')
+          .select('id, name, status')
+          .eq('id', priorTenantId)
+          .maybeSingle();
+
+        if (priorTenant && priorTenant.status === 'active') {
+          resolvedTenantId = priorTenant.id;
+          tenantName = priorTenant.name;
+        }
+      }
+    }
+
+    if (!tenantName && resolvedTenantId && resolvedTenantId !== 'platform') {
+      const { data: activeTenant } = await supabaseAdmin
+        .from('tenants')
+        .select('name')
+        .eq('id', resolvedTenantId)
+        .maybeSingle();
+      tenantName = activeTenant?.name;
+    }
+  }
+
   // Task 20.2: Log successful token refresh with role verification
   try {
-    const ip = request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || 
-               request.headers.get('x-real-ip') || undefined;
-    const userAgent = request.headers.get('user-agent') || undefined;
-    
     await activityLogService.logAction(
       user.id,
       'token_refreshed',
@@ -131,37 +179,43 @@ export const POST = withErrorHandler(async (request: NextRequest) => {
         userId: user.id,
         role: user.role,
         roleVerified: true,
+        tenantId: resolvedTenantId,
         timestamp: new Date().toISOString(),
         ip,
         userAgent,
         status: 'success',
       },
       request,
-      user.tenant_id
+      resolvedTenantId === 'platform' ? undefined : resolvedTenantId
     );
   } catch (logError) {
     logger.debug('Failed to log token refresh', { error: String(logError), userId: user.id });
   }
 
-  const token = generateToken({ userId: user.id, email: user.email, role: user.role, tenantId: user.tenant_id });
+  const token = generateToken({
+    userId: user.id,
+    email: user.email,
+    role: user.role,
+    tenantId: resolvedTenantId,
+  });
 
   const response = NextResponse.json({
     success: true,
     data: {
       token,
-      refreshToken: rotated.token,  // Return new refresh token in body
+      refreshToken: rotated.token,
       user: {
         id: user.id,
         email: user.email,
         username: user.username,
         role: user.role,
+        preferred_language: user.preferred_language === 'fil' ? 'fil' : 'en',
+        tenantId: resolvedTenantId,
+        ...(tenantName ? { tenantName } : {}),
       },
     },
     message: 'Token refreshed successfully',
   });
-
-  // NOTE: NO COOKIES SET - All tokens are returned in response body for session storage
-  // Frontend should store token and refreshToken in sessionStorage
 
   return response;
 });

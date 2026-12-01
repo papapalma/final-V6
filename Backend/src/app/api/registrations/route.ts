@@ -8,6 +8,8 @@ import { handleOptionsRequest } from '@/middleware/cors';
 import { requireTenantContext } from '@/middleware/tenantContext';
 import { supabaseAdmin } from '@/lib/supabase-admin';
 import { generateUploadToken } from '@/lib/auth/jwt';
+import { logger } from '@/utils/logger';
+import { sendPushNotificationToRoles } from '@/services/pushService';
 
 // OPTIONS /api/registrations
 export async function OPTIONS(request: NextRequest) {
@@ -150,6 +152,32 @@ export const POST = withErrorHandler(async (request: NextRequest) => {
     // Omit password_hash from response and attach upload_token for requirement files
     const { password_hash, ...safeReg } = registration as any;
     const upload_token = generateUploadToken(safeReg.id, tenantId);
+
+    // Fire-and-forget staff/admin Web Push alert for pending registration review
+    if (!isTestMode && tenantId) {
+      const applicantName =
+        `${safeReg.first_name || ''} ${safeReg.last_name || ''}`.trim() || 'A new trainee';
+      void sendPushNotificationToRoles(
+        tenantId,
+        ['local_admin', 'staff_training_coordinator'],
+        {
+          title: 'New Trainee Registration',
+          body: `${applicantName} submitted a registration for review.`,
+          tag: `registration-${safeReg.id}`,
+          url: '/registrations',
+          data: {
+            type: 'registration_submitted',
+            registrationId: safeReg.id,
+          },
+        }
+      ).catch((pushErr) => {
+        logger.warn('[Registration] Background staff push failed', {
+          registrationId: safeReg.id,
+          error: String(pushErr),
+        });
+      });
+    }
+
     return createdResponse(
       { ...safeReg, upload_token },
       'Registration submitted successfully. Please wait for admin approval before logging in.'

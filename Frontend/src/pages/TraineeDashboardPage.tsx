@@ -142,7 +142,7 @@ interface TodayAttendanceStatus {
 }
 
 export default function TraineeDashboardPage() {
-  const { user } = useAuth();
+  const { user, updateUserProfile } = useAuth();
   const [loading, setLoading] = useState(true);
   const [traineeProfile, setTraineeProfile] = useState<TraineeProfile | null>(null);
   const [attendanceStats, setAttendanceStats] = useState<AttendanceStats | null>(null);
@@ -233,6 +233,11 @@ export default function TraineeDashboardPage() {
         };
         
         setTraineeProfile(profileData);
+        const fullName = [profileData.first_name, profileData.last_name].filter(Boolean).join(' ').trim();
+        updateUserProfile?.({
+          avatar: profileData.photo_path || null,
+          ...(fullName ? { displayName: fullName } : {}),
+        });
         setAttendanceStats(dashboardData.attendanceStats);
         setRecentAttendance(dashboardData.recentAttendance);
         setUpcomingSessions(dashboardData.upcomingSessions || []);
@@ -261,7 +266,7 @@ export default function TraineeDashboardPage() {
       window.removeEventListener('offline', handleOffline);
       window.removeEventListener(ATTENDANCE_UPDATED_EVENT, handleAttendanceUpdated);
     };
-  }, [user]);
+  }, [user?.id]);
 
   const _formatDate = (dateString: string) => {
     return new Date(dateString).toLocaleDateString('en-US', {

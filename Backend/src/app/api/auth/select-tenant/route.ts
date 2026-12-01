@@ -27,6 +27,7 @@ import { activityLogService } from '@/services/activityLogService';
 import { authRecoveryService } from '@/services/authRecoveryService';
 import { redeemTenantSelectionToken } from '@/services/multiTenantAuthService';
 import { isMissingDeletedAtColumnError } from '@/lib/userSoftDelete';
+import { resolveUserIdentity } from '@/lib/userIdentity';
 import { supabaseAdmin } from '@/lib/supabase-admin';
 
 // ---------------------------------------------------------------------------
@@ -135,7 +136,12 @@ export const POST = withErrorHandler(async (request: NextRequest) => {
   await activityLogService.logAction(result.userId, 'login', 'user', result.userId, undefined, undefined, validatedData.tenant_id);
 
   const refreshTokenMaxAge =
-    Number(process.env.REFRESH_TOKEN_EXPIRES_DAYS || 14) * 24 * 60 * 60;
+    Number(process.env.REFRESH_TOKEN_EXPIRES_DAYS || 30) * 24 * 60 * 60;
+
+  const identity = await resolveUserIdentity(
+    { id: user.id, email: user.email, role: user.role },
+    validatedData.tenant_id
+  );
 
   const response = NextResponse.json({
     success: true,
@@ -147,6 +153,8 @@ export const POST = withErrorHandler(async (request: NextRequest) => {
         username: user.username,
         role: user.role,
         preferred_language: user.preferred_language === 'fil' ? 'fil' : 'en',
+        ...(identity.displayName ? { displayName: identity.displayName } : {}),
+        ...(identity.avatar ? { avatar: identity.avatar } : {}),
         tenantId: validatedData.tenant_id,
         tenantName: tenant.name,
       },

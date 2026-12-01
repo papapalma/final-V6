@@ -30,7 +30,10 @@ export async function GET(request: NextRequest) {
     return corsResponse(successResponse(conversations), request);
   } catch (error: any) {
     logger.error('Error fetching conversations', { error });
-    return corsResponse(errorResponse(error.message || 'Failed to fetch conversations', 500), request);
+    const isMessengerErr = error instanceof MessengerError;
+    const status = isMessengerErr ? error.statusCode : 500;
+    const message = isMessengerErr ? error.message : 'Failed to fetch conversations';
+    return corsResponse(errorResponse(message, status), request);
   }
 }
 
@@ -49,7 +52,7 @@ export async function POST(request: NextRequest) {
     const body = await request.json();
     const { recipientId } = body;
 
-    if (!recipientId) {
+    if (!recipientId || typeof recipientId !== 'string') {
       return corsResponse(errorResponse('recipientId is required', 400), request);
     }
 
@@ -59,12 +62,19 @@ export async function POST(request: NextRequest) {
       tenantId,
       role
     );
-    const details = await MessengerService.getConversationDetails(conversationId, userId);
+    const details = await MessengerService.getConversationDetails(
+      conversationId,
+      userId,
+      tenantId,
+      role
+    );
 
     return corsResponse(successResponse({ conversationId, conversation: details }), request);
   } catch (error: any) {
     logger.error('Error creating direct conversation', { error });
-    const status = error instanceof MessengerError ? error.statusCode : 500;
-    return corsResponse(errorResponse(error.message || 'Failed to create conversation', status), request);
+    const isMessengerErr = error instanceof MessengerError;
+    const status = isMessengerErr ? error.statusCode : 500;
+    const message = isMessengerErr ? error.message : 'Failed to create conversation';
+    return corsResponse(errorResponse(message, status), request);
   }
 }

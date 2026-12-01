@@ -1,12 +1,20 @@
 import api from './api';
 import {
-  encryptToken,
-  decryptToken,
+  clearEncryptionKey,
   getEncryptedToken,
   setEncryptedToken,
   removeEncryptedToken,
   clearAllEncryptedTokens,
 } from '../utils/encryption';
+import {
+  AUTH_REFRESH_TOKEN_KEY,
+  AUTH_SELECTION_TOKEN_KEY,
+  AUTH_TOKEN_KEY,
+  AUTH_USER_KEY,
+  clearAllAuthStorage,
+  getStoredUserRaw,
+  setRememberMePreference,
+} from '../utils/authStorage';
 
 /**
  * Authentication API Service
@@ -44,6 +52,8 @@ export interface AuthResponse {
     email: string;
     role: string;
     preferred_language?: 'en' | 'fil';
+    displayName?: string;
+    avatar?: string;
     tenantId?: string;
     tenantName?: string;
   };
@@ -72,57 +82,71 @@ export interface User {
   email: string;
   role: string;
   preferred_language?: 'en' | 'fil';
+  displayName?: string;
+  avatar?: string;
   created_at?: string;
   updated_at?: string;
 }
 
-const STORAGE_KEY = 'bmdc-auth-token';
-const REFRESH_TOKEN_KEY = 'bmdc-refresh-token';
-const SELECTION_TOKEN_KEY = 'bmdc-selection-token';
+const STORAGE_KEY = AUTH_TOKEN_KEY;
+const REFRESH_TOKEN_KEY = AUTH_REFRESH_TOKEN_KEY;
+const SELECTION_TOKEN_KEY = AUTH_SELECTION_TOKEN_KEY;
 
 class AuthService {
   /**
    * Login user — returns either a full AuthResponse or a TenantSelectionResponse
    */
-  async login(credentials: LoginCredentials): Promise<LoginResponse> {
+  async login(
+    credentials: LoginCredentials,
+    options?: { rememberMe?: boolean }
+  ): Promise<LoginResponse> {
+    if (typeof options?.rememberMe === 'boolean') {
+      setRememberMePreference(options.rememberMe);
+    }
+
     const apiResponse = await api.post<LoginResponse>('/auth/login', credentials);
-    
+
     // API response structure: { success, data: LoginResponse, message }
-    // Store token encrypted in sessionStorage if it's an AuthResponse (not tenant selection)
+    // Store token encrypted in active auth storage (persistent localStorage by default)
     if ('token' in apiResponse.data) {
       const authResponse = apiResponse.data as AuthResponse;
       await setEncryptedToken(STORAGE_KEY, authResponse.token);
-      // Also store refresh token if provided
       if (authResponse.refreshToken) {
         await setEncryptedToken(REFRESH_TOKEN_KEY, authResponse.refreshToken);
       }
       api.clearCache();
     }
-    
+
     return apiResponse.data;
   }
 
   /**
    * Select tenant after multi-tenant login prompt
    */
-  async selectTenant(selectionToken: string, tenantId: string): Promise<AuthResponse> {
+  async selectTenant(
+    selectionToken: string,
+    tenantId: string,
+    options?: { rememberMe?: boolean }
+  ): Promise<AuthResponse> {
+    if (typeof options?.rememberMe === 'boolean') {
+      setRememberMePreference(options.rememberMe);
+    }
+
     const apiResponse = await api.post<AuthResponse>('/auth/select-tenant', {
       selection_token: selectionToken,
       tenant_id: tenantId,
     });
-    
+
     // API response structure: { success, data: AuthResponse, message }
-    // Store token encrypted in sessionStorage
     if (apiResponse.data.token) {
       const token = apiResponse.data.token;
       await setEncryptedToken(STORAGE_KEY, token);
-      // Also store refresh token if provided
       if (apiResponse.data.refreshToken) {
         await setEncryptedToken(REFRESH_TOKEN_KEY, apiResponse.data.refreshToken);
       }
       api.clearCache();
     }
-    
+
     return apiResponse.data;
   }
 
@@ -131,7 +155,6 @@ class AuthService {
    */
   async register(data: RegisterData): Promise<AuthResponse> {
     const response = await api.post<AuthResponse>('/auth/register', data);
-    // Token is encrypted and stored in sessionStorage by authService.login() if needed
     return response.data;
   }
 
@@ -140,18 +163,22 @@ class AuthService {
    */
   async logout(): Promise<void> {
     try {
-      // Get refresh token from sessionStorage to send to backend for revocation
+      // Get refresh token from active storage to send to backend for revocation
       const refreshToken = await getEncryptedToken(REFRESH_TOKEN_KEY);
-      await api.post('/auth/logout', { refreshToken });
+      await api.post('/auth/logout', { refreshToken }, { timeout: 4000 });
     } catch {
       // Ignore errors — still clear client-side user cache
     } finally {
-      // Clear all auth tokens from sessionStorage and drop any cached API responses
       clearAllEncryptedTokens([
-        'bmdc-user',
+        AUTH_USER_KEY,
         STORAGE_KEY,
         REFRESH_TOKEN_KEY,
         SELECTION_TOKEN_KEY,
+      ]);
+      clearAllAuthStorage();
+      await Promise.race([
+        clearEncryptionKey(),
+        new Promise((resolve) => setTimeout(resolve, 1000)),
       ]);
       api.clearCache();
     }
@@ -255,9 +282,7 @@ class AuthService {
    * Check if user is authenticated
    */
   isAuthenticated(): boolean {
-    // Can no longer check the HttpOnly cookie from JS.
-    // Use the presence of user profile data as a proxy.
-    return !!sessionStorage.getItem('bmdc-user');
+    return Boolean(getStoredUserRaw());
   }
 
   /**

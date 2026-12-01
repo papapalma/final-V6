@@ -1,6 +1,15 @@
 import axios, { AxiosInstance, AxiosRequestConfig, AxiosResponse, AxiosError } from 'axios';
 import { logger } from '../utils/logger';
-import { getEncryptedToken, setEncryptedToken } from '../utils/encryption';
+import { clearEncryptionKey, getEncryptedToken, setEncryptedToken } from '../utils/encryption';
+import {
+  AUTH_REFRESH_TOKEN_KEY,
+  AUTH_TOKEN_KEY,
+  clearAllAuthStorage,
+  getAuthItem,
+  getStoredUser,
+  getStoredUserRaw,
+  setStoredUser,
+} from '../utils/authStorage';
 
 // ---------------------------------------------------------------------------
 // Secure Short-Lived In-Memory GET Cache & In-Flight Request Deduplication
@@ -37,15 +46,117 @@ function hashString(input: string): string {
 }
 
 function getSessionCacheScope(): string {
-  if (typeof sessionStorage === 'undefined') return 'anon';
   try {
-    const encryptedToken = sessionStorage.getItem('bmdc-auth-token');
-    const savedUser = sessionStorage.getItem('bmdc-user') || '';
+    const encryptedToken = getAuthItem(AUTH_TOKEN_KEY);
+    const savedUser = getStoredUserRaw() || '';
     if (!encryptedToken && !savedUser) return 'anon';
     return hashString(`${encryptedToken || ''}|${savedUser}`);
   } catch {
     return 'anon';
   }
+}
+
+// Single-flight refresh lock so concurrent 401 responses share one rotating refresh request
+let refreshInFlight: Promise<string | null> | null = null;
+
+function isDefinitiveAuthRejection(err: unknown): boolean {
+  const status = (err as AxiosError | undefined)?.response?.status;
+  return status === 401 || status === 403;
+}
+
+function handleConfirmedSessionExpiry(): void {
+  clearGetCacheStore();
+  clearAllAuthStorage();
+  void clearEncryptionKey();
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('bmdc:auth-expired'));
+    if (window.location.pathname !== '/') {
+      window.location.href = '/';
+    }
+  }
+}
+
+async function performSingleFlightRefresh(): Promise<string> {
+  if (!refreshInFlight) {
+    refreshInFlight = (async () => {
+      const refreshToken = await getEncryptedToken(AUTH_REFRESH_TOKEN_KEY);
+      if (!refreshToken) {
+        const missingErr = new Error('No refresh token available') as Error & {
+          response?: { status: number };
+        };
+        missingErr.response = { status: 401 };
+        throw missingErr;
+      }
+
+      const response = await apiClient.post<{
+        data?: {
+          token?: string;
+          refreshToken?: string;
+          user?: {
+            id?: string;
+            email?: string;
+            username?: string;
+            role?: string;
+            tenantId?: string;
+            tenantName?: string;
+            preferred_language?: 'en' | 'fil';
+          };
+        };
+      }>(
+        '/auth/refresh',
+        { refreshToken },
+        { _retry: true } as AxiosRequestConfig & { _retry?: boolean }
+      );
+
+      const newToken = response.data?.data?.token;
+      if (!newToken) {
+        const invalidErr = new Error('Refresh response missing token') as Error & {
+          response?: { status: number };
+        };
+        invalidErr.response = { status: 401 };
+        throw invalidErr;
+      }
+
+      await setEncryptedToken(AUTH_TOKEN_KEY, newToken);
+      if (response.data?.data?.refreshToken) {
+        await setEncryptedToken(AUTH_REFRESH_TOKEN_KEY, response.data.data.refreshToken);
+      }
+
+      const refreshedUser = response.data?.data?.user;
+      if (refreshedUser) {
+        const existingUser = getStoredUser<Record<string, unknown>>() || {};
+        setStoredUser({
+          ...existingUser,
+          id: refreshedUser.id ?? existingUser.id,
+          name: refreshedUser.username ?? existingUser.name,
+          email: refreshedUser.email ?? existingUser.email,
+          role: refreshedUser.role ?? existingUser.role,
+          ...(refreshedUser.tenantId ? { tenantId: refreshedUser.tenantId } : {}),
+          ...(refreshedUser.tenantName ? { tenantName: refreshedUser.tenantName } : {}),
+          ...(refreshedUser.preferred_language
+            ? { preferredLanguage: refreshedUser.preferred_language }
+            : {}),
+        });
+      }
+
+      clearGetCacheStore();
+      return newToken;
+    })().catch((refreshError) => {
+      // Only wipe stored session on definitive 401/403 rejection (never on offline / 5xx).
+      if (isDefinitiveAuthRejection(refreshError)) {
+        handleConfirmedSessionExpiry();
+      }
+      throw refreshError;
+    }).finally(() => {
+      refreshInFlight = null;
+    });
+  }
+
+  const token = await refreshInFlight;
+  if (!token) {
+    throw new Error('Token refresh returned empty token');
+  }
+  return token;
 }
 
 function stableSerializeParams(params: unknown): string {
@@ -197,46 +308,50 @@ apiClient.interceptors.response.use(
       }
     }
 
-    // Handle 401 Unauthorized.
-    // Try one refresh attempt using the cached session, then retry the original request.
-    if (status === 401 && !originalRequest._retry) {
-      const hasCachedUser = !!sessionStorage.getItem('bmdc-user');
-      originalRequest._retry = true;
+    // Handle 401 Unauthorized with single-flight silent refresh.
+    if (status === 401 && originalRequest && !originalRequest._retry) {
+      const requestUrl = originalRequest.url || '';
+      const isAuthCredentialEndpoint =
+        requestUrl.includes('/auth/login') ||
+        requestUrl.includes('/auth/logout') ||
+        requestUrl.includes('/auth/select-tenant') ||
+        requestUrl.includes('/auth/register');
 
-      // Avoid infinite loop when refresh endpoint itself fails.
-      if (originalRequest.url?.includes('/auth/refresh')) {
-        clearGetCacheStore();
-        sessionStorage.removeItem('bmdc-user');
-        window.location.href = '/';
+      if (isAuthCredentialEndpoint) {
         return Promise.reject(error);
       }
 
-      // Anonymous requests should not trigger refresh. There is no session to recover.
-      if (!hasCachedUser) {
-        if (originalRequest.url?.includes('/auth/me')) {
-          sessionStorage.removeItem('bmdc-user');
-        }
+      originalRequest._retry = true;
+
+      // Avoid infinite loop when refresh endpoint itself fails.
+      if (requestUrl.includes('/auth/refresh')) {
+        handleConfirmedSessionExpiry();
+        return Promise.reject(error);
+      }
+
+      const hasSessionToRecover = Boolean(
+        getStoredUserRaw() || getAuthItem(AUTH_REFRESH_TOKEN_KEY)
+      );
+
+      // Anonymous requests have no session to recover.
+      if (!hasSessionToRecover) {
         return Promise.reject(error);
       }
 
       try {
-        const response = await apiClient.post<{ data: { token: string; refreshToken: string } }>('/auth/refresh');
-        
-        // Store refreshed tokens encrypted in sessionStorage
-        // API response structure: { success, data: { token, refreshToken, user }, message }
-        if (response.data.data?.token) {
-          await setEncryptedToken('bmdc-auth-token', response.data.data.token);
-          if (response.data.data.refreshToken) {
-            await setEncryptedToken('bmdc-refresh-token', response.data.data.refreshToken);
-          }
-          clearGetCacheStore();
+        const newToken = await performSingleFlightRefresh();
+
+        if (originalRequest.headers && typeof (originalRequest.headers as any).set === 'function') {
+          (originalRequest.headers as any).set('Authorization', `Bearer ${newToken}`);
+        } else {
+          originalRequest.headers = {
+            ...(originalRequest.headers || {}),
+            Authorization: `Bearer ${newToken}`,
+          };
         }
-        
+
         return apiClient(originalRequest);
       } catch (refreshError) {
-        clearGetCacheStore();
-        sessionStorage.removeItem('bmdc-user');
-        window.location.href = '/';
         return Promise.reject(refreshError);
       }
     }

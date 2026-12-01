@@ -225,6 +225,8 @@ import {
   messengerEvents,
   resolveUserDetails,
   clearMessengerCaches,
+  validateAttachmentMagicBytes,
+  requireMessengerTenantId,
 } from '@/services/messengerService';
 
 const TENANT_A = '194876de-a68c-4d33-8f80-c0978e5d44b3';
@@ -407,8 +409,19 @@ describe('MessengerService', () => {
     });
   });
 
-  describe('getAvailableContacts (tenant & role scoping)', () => {
-    it('lets local_admin/staff see tenant staff, super admins, and active approved trainees only', async () => {
+  describe('getAvailableContacts (tenant, role & super_admin exclusion)', () => {
+    it('lets local_admin/staff see tenant staff and active approved trainees only (zero super_admin or soft-deleted)', async () => {
+      // Add a soft-deleted staff member in Tenant A to verify exclusion
+      const deletedStaffId = '11111111-1111-4111-8111-111111111199';
+      db.users.push({
+        id: deletedStaffId,
+        email: 'archived@bmdc.ph',
+        username: 'archived_staff',
+        role: 'staff_training_coordinator',
+        deleted_at: '2026-01-02T00:00:00Z',
+      });
+      db.users_tenants.push({ user_id: deletedStaffId, tenant_id: TENANT_A, is_primary: true });
+
       const contacts = await MessengerService.getAvailableContacts(
         LOCAL_ADMIN_A_ID,
         TENANT_A,
@@ -416,14 +429,15 @@ describe('MessengerService', () => {
       );
       const ids = contacts.map((c) => c.id);
 
-      expect(ids).toContain(SUPER_ADMIN_ID);
       expect(ids).toContain(STAFF_COORD_A_ID);
       expect(ids).toContain(TRAINEE_TA_ONLY_ID);
       expect(ids).toContain(TRAINEE_USERCOL_ID);
       expect(ids).toContain(TRAINEE_EMAIL_ONLY_ID);
 
-      // Excluded: self, orphaned non-tenant staff, cross-tenant admin, soft-deleted, pending
+      // Excluded: super_admin, self, archived staff, orphaned non-tenant staff, cross-tenant admin, soft-deleted, pending
+      expect(ids).not.toContain(SUPER_ADMIN_ID);
       expect(ids).not.toContain(LOCAL_ADMIN_A_ID);
+      expect(ids).not.toContain(deletedStaffId);
       expect(ids).not.toContain(ORPHAN_STAFF_ID);
       expect(ids).not.toContain(TENANT_B_ADMIN_ID);
       expect(ids).not.toContain(TRAINEE_DELETED_ID);
@@ -435,7 +449,7 @@ describe('MessengerService', () => {
       expect(lastStaffIdx).toBeLessThan(firstTraineeIdx);
     });
 
-    it('restricts trainees to tenant staff and super admins (zero other trainees)', async () => {
+    it('restricts trainees to tenant staff and local admins only (zero other trainees, zero super_admin)', async () => {
       const contacts = await MessengerService.getAvailableContacts(
         TRAINEE_TA_ONLY_ID,
         TENANT_A,
@@ -445,26 +459,24 @@ describe('MessengerService', () => {
 
       expect(ids).toContain(LOCAL_ADMIN_A_ID);
       expect(ids).toContain(STAFF_COORD_A_ID);
-      expect(ids).toContain(SUPER_ADMIN_ID);
-      expect(contacts.every((c) => c.role !== 'trainee')).toBe(true);
+      expect(ids).not.toContain(SUPER_ADMIN_ID);
+      expect(contacts.every((c) => c.role !== 'trainee' && c.role !== 'super_admin')).toBe(true);
       expect(ids).not.toContain(ORPHAN_STAFF_ID);
       expect(ids).not.toContain(TENANT_B_ADMIN_ID);
     });
 
-    it('lets super_admin see active users across all active tenants without orphans', async () => {
-      const contacts = await MessengerService.getAvailableContacts(
-        SUPER_ADMIN_ID,
-        'platform',
-        'super_admin'
-      );
-      const ids = contacts.map((c) => c.id);
+    it('blocks super_admin from listing contacts with 403', async () => {
+      await expect(
+        MessengerService.getAvailableContacts(SUPER_ADMIN_ID, 'platform', 'super_admin')
+      ).rejects.toMatchObject({ statusCode: 403 });
+    });
 
-      expect(ids).toContain(LOCAL_ADMIN_A_ID);
-      expect(ids).toContain(TENANT_B_ADMIN_ID);
-      expect(ids).toContain(TRAINEE_TA_ONLY_ID);
-      expect(ids).not.toContain(ORPHAN_STAFF_ID);
-      expect(ids).not.toContain(TRAINEE_DELETED_ID);
-      expect(ids).not.toContain(TRAINEE_PENDING_ID);
+    it('fails closed with 403 when tenantId is missing or non-UUID instead of defaulting to BMDC', async () => {
+      expect(() => requireMessengerTenantId(undefined)).toThrow(MessengerError);
+      expect(() => requireMessengerTenantId('platform')).toThrow(MessengerError);
+      await expect(
+        MessengerService.getAvailableContacts(LOCAL_ADMIN_A_ID, 'not-a-uuid', 'local_admin')
+      ).rejects.toMatchObject({ statusCode: 403 });
     });
   });
 
@@ -506,7 +518,7 @@ describe('MessengerService', () => {
       ).rejects.toMatchObject({ statusCode: 403 });
     });
 
-    it('blocks cross-tenant DMs for non-super-admin users with 403', async () => {
+    it('blocks cross-tenant DMs with 403', async () => {
       await expect(
         MessengerService.getOrCreateDirectConversation(
           LOCAL_ADMIN_A_ID,
@@ -517,22 +529,38 @@ describe('MessengerService', () => {
       ).rejects.toMatchObject({ statusCode: 403 });
     });
 
-    it('allows super_admin to DM a tenant trainee using the trainee tenant UUID', async () => {
-      const convId = await MessengerService.getOrCreateDirectConversation(
-        SUPER_ADMIN_ID,
-        TRAINEE_TA_ONLY_ID,
-        'platform',
-        'super_admin'
-      );
-      const created = db.conversations.find((c) => c.id === convId);
-      expect(created).toBeDefined();
-      expect(created.tenant_id).toBe(TENANT_A);
-      expect(created.type).toBe('direct');
+    it('blocks anyone from starting a DM with super_admin AND blocks super_admin from starting DMs', async () => {
+      await expect(
+        MessengerService.getOrCreateDirectConversation(
+          LOCAL_ADMIN_A_ID,
+          SUPER_ADMIN_ID,
+          TENANT_A,
+          'local_admin'
+        )
+      ).rejects.toMatchObject({ statusCode: 403 });
+
+      await expect(
+        MessengerService.getOrCreateDirectConversation(
+          TRAINEE_TA_ONLY_ID,
+          SUPER_ADMIN_ID,
+          TENANT_A,
+          'trainee'
+        )
+      ).rejects.toMatchObject({ statusCode: 403 });
+
+      await expect(
+        MessengerService.getOrCreateDirectConversation(
+          SUPER_ADMIN_ID,
+          TRAINEE_TA_ONLY_ID,
+          TENANT_A,
+          'super_admin'
+        )
+      ).rejects.toMatchObject({ statusCode: 403 });
     });
   });
 
   describe('syncProgramGroupChatsForUser', () => {
-    it('syncs tenant staff, super admins, and active non-dropped trainees while pruning orphaned participants', async () => {
+    it('syncs tenant staff and active non-dropped trainees while pruning orphaned participants AND super_admin', async () => {
       const existingGcId = '44444444-4444-4444-8444-444444444401';
       db.conversations.push({
         id: existingGcId,
@@ -541,9 +569,10 @@ describe('MessengerService', () => {
         program_id: PROG_A_ID,
         title: 'Backhoe Loader NC II (Program GC)',
       });
-      // Seed stale orphaned staff + dropped trainee in the existing GC
+      // Seed stale orphaned staff + dropped trainee + legacy super_admin in the existing GC
       db.conversation_participants.push(
         { conversation_id: existingGcId, user_id: LOCAL_ADMIN_A_ID },
+        { conversation_id: existingGcId, user_id: SUPER_ADMIN_ID },
         { conversation_id: existingGcId, user_id: ORPHAN_STAFF_ID },
         { conversation_id: existingGcId, user_id: TRAINEE_DROPPED_ID }
       );
@@ -563,13 +592,13 @@ describe('MessengerService', () => {
         expect.arrayContaining([
           LOCAL_ADMIN_A_ID,
           STAFF_COORD_A_ID,
-          SUPER_ADMIN_ID,
           TRAINEE_TA_ONLY_ID,
           TRAINEE_USERCOL_ID,
         ])
       );
 
-      // Orphaned staff, dropped trainee, soft-deleted trainee, and other-tenant admin pruned/excluded
+      // Super admin, orphaned staff, dropped trainee, soft-deleted trainee, and other-tenant admin pruned/excluded
+      expect(members).not.toContain(SUPER_ADMIN_ID);
       expect(members).not.toContain(ORPHAN_STAFF_ID);
       expect(members).not.toContain(TRAINEE_DROPPED_ID);
       expect(members).not.toContain(TRAINEE_DELETED_ID);
@@ -596,7 +625,13 @@ describe('MessengerService', () => {
         });
       }
 
-      const recent = await MessengerService.getMessages(convId, LOCAL_ADMIN_A_ID, 2);
+      const recent = await MessengerService.getMessages(
+        convId,
+        LOCAL_ADMIN_A_ID,
+        TENANT_A,
+        'local_admin',
+        2
+      );
       expect(recent.map((m) => m.content)).toEqual(['Message 4', 'Message 5']);
     });
 
@@ -633,18 +668,236 @@ describe('MessengerService', () => {
       messengerEvents.on('message_unsend', listener);
 
       try {
-        await MessengerService.unsendMessage(convId, 'msg-fresh', LOCAL_ADMIN_A_ID);
+        await MessengerService.unsendMessage(
+          convId,
+          'msg-fresh',
+          LOCAL_ADMIN_A_ID,
+          TENANT_A,
+          'local_admin'
+        );
         expect(emitted).toEqual({
           conversationId: convId,
+          tenantId: TENANT_A,
           messageId: 'msg-fresh',
           recipients: [LOCAL_ADMIN_A_ID, TRAINEE_TA_ONLY_ID],
         });
 
         await expect(
-          MessengerService.unsendMessage(convId, 'msg-old', LOCAL_ADMIN_A_ID)
+          MessengerService.unsendMessage(
+            convId,
+            'msg-old',
+            LOCAL_ADMIN_A_ID,
+            TENANT_A,
+            'local_admin'
+          )
         ).rejects.toThrow(MessengerError);
       } finally {
         messengerEvents.off('message_unsend', listener);
+      }
+    });
+  });
+
+  describe('Adversarial Security, Private DM Isolation & Seen Receipts', () => {
+    it('blocks same-tenant non-participants and cross-tenant users from reading, sending, marking read, or fetching attachments in a private DM', async () => {
+      const dmId = '99999999-9999-4999-8999-999999999901';
+      const attachmentUrl = `/api/messages/${dmId}/attachments/1732-secret.pdf`;
+      db.conversations.push({ id: dmId, tenant_id: TENANT_A, type: 'direct' });
+      db.conversation_participants.push(
+        { conversation_id: dmId, user_id: LOCAL_ADMIN_A_ID },
+        { conversation_id: dmId, user_id: TRAINEE_TA_ONLY_ID }
+      );
+      db.messages.push({
+        id: 'm-secret',
+        conversation_id: dmId,
+        sender_id: LOCAL_ADMIN_A_ID,
+        content: 'Confidential coaching note',
+        attachment_url: attachmentUrl,
+        attachment_type: 'file',
+        attachment_name: 'secret.pdf',
+        is_deleted: false,
+        created_at: '2026-11-28T10:00:00.000Z',
+      });
+
+      // Same-tenant non-participant (Coordinator in Tenant A) is blocked everywhere
+      await expect(
+        MessengerService.getConversationWithMessages(dmId, STAFF_COORD_A_ID, TENANT_A, 'staff_training_coordinator')
+      ).rejects.toMatchObject({ statusCode: 403 });
+      await expect(
+        MessengerService.sendMessage(dmId, STAFF_COORD_A_ID, 'Snooping', undefined, TENANT_A, 'staff_training_coordinator')
+      ).rejects.toMatchObject({ statusCode: 403 });
+      await expect(
+        MessengerService.markAsRead(dmId, STAFF_COORD_A_ID, TENANT_A, 'staff_training_coordinator')
+      ).rejects.toMatchObject({ statusCode: 403 });
+      await expect(
+        MessengerService.verifyAttachmentAccess(dmId, [attachmentUrl], STAFF_COORD_A_ID, TENANT_A, 'staff_training_coordinator')
+      ).rejects.toMatchObject({ statusCode: 403 });
+
+      // Cross-tenant admin (Tenant B) is blocked even if mistakenly added to conversation_participants
+      db.conversation_participants.push({ conversation_id: dmId, user_id: TENANT_B_ADMIN_ID });
+      await expect(
+        MessengerService.getConversationWithMessages(dmId, TENANT_B_ADMIN_ID, TENANT_B, 'local_admin')
+      ).rejects.toMatchObject({ statusCode: 403 });
+      await expect(
+        MessengerService.sendMessage(dmId, TENANT_B_ADMIN_ID, 'Cross-tenant write', undefined, TENANT_B, 'local_admin')
+      ).rejects.toMatchObject({ statusCode: 403 });
+      await expect(
+        MessengerService.verifyAttachmentAccess(dmId, [attachmentUrl], TENANT_B_ADMIN_ID, TENANT_B, 'local_admin')
+      ).rejects.toMatchObject({ statusCode: 403 });
+
+      // Super Admin is blocked everywhere
+      await expect(
+        MessengerService.getConversationWithMessages(dmId, SUPER_ADMIN_ID, TENANT_A, 'super_admin')
+      ).rejects.toMatchObject({ statusCode: 403 });
+      await expect(
+        MessengerService.verifyAttachmentAccess(dmId, [attachmentUrl], SUPER_ADMIN_ID, TENANT_A, 'super_admin')
+      ).rejects.toMatchObject({ statusCode: 403 });
+
+      // Legitimate participant succeeds
+      const access = await MessengerService.verifyAttachmentAccess(
+        dmId,
+        [attachmentUrl],
+        TRAINEE_TA_ONLY_ID,
+        TENANT_A,
+        'trainee'
+      );
+      expect(access.tenantId).toBe(TENANT_A);
+    });
+
+    it('hides and locks down any legacy DM involving a super_admin', async () => {
+      const legacyDmId = '99999999-9999-4999-8999-999999999902';
+      db.conversations.push({ id: legacyDmId, tenant_id: TENANT_A, type: 'direct' });
+      db.conversation_participants.push(
+        { conversation_id: legacyDmId, user_id: LOCAL_ADMIN_A_ID },
+        { conversation_id: legacyDmId, user_id: SUPER_ADMIN_ID }
+      );
+
+      const list = await MessengerService.listUserConversations(
+        LOCAL_ADMIN_A_ID,
+        TENANT_A,
+        'local_admin'
+      );
+      expect(list.some((c: any) => c.id === legacyDmId)).toBe(false);
+
+      await expect(
+        MessengerService.getConversationWithMessages(legacyDmId, LOCAL_ADMIN_A_ID, TENANT_A, 'local_admin')
+      ).rejects.toMatchObject({ statusCode: 403 });
+
+      await expect(
+        MessengerService.sendMessage(legacyDmId, LOCAL_ADMIN_A_ID, 'Ping super admin', undefined, TENANT_A, 'local_admin')
+      ).rejects.toMatchObject({ statusCode: 403 });
+    });
+
+    it('rejects forged attachment URLs, oversized messages, and spoofed file magic bytes', async () => {
+      const dmId = '99999999-9999-4999-8999-999999999903';
+      const otherConvId = '99999999-9999-4999-8999-999999999904';
+      db.conversations.push({ id: dmId, tenant_id: TENANT_A, type: 'direct' });
+      db.conversation_participants.push(
+        { conversation_id: dmId, user_id: LOCAL_ADMIN_A_ID },
+        { conversation_id: dmId, user_id: TRAINEE_TA_ONLY_ID }
+      );
+
+      // Foreign conversation URL rejected
+      await expect(
+        MessengerService.sendMessage(
+          dmId,
+          LOCAL_ADMIN_A_ID,
+          'Look',
+          { url: `/api/messages/${otherConvId}/attachments/stolen.pdf`, type: 'file', name: 'stolen.pdf' },
+          TENANT_A,
+          'local_admin'
+        )
+      ).rejects.toMatchObject({ statusCode: 403 });
+
+      // Cross-tenant / external URL rejected
+      await expect(
+        MessengerService.sendMessage(
+          dmId,
+          LOCAL_ADMIN_A_ID,
+          'Look',
+          { url: `https://evil.example/payload.png`, type: 'image', name: 'payload.png' },
+          TENANT_A,
+          'local_admin'
+        )
+      ).rejects.toMatchObject({ statusCode: 403 });
+
+      // >4000 char message rejected with 400
+      await expect(
+        MessengerService.sendMessage(dmId, LOCAL_ADMIN_A_ID, 'a'.repeat(4001), undefined, TENANT_A, 'local_admin')
+      ).rejects.toMatchObject({ statusCode: 400 });
+
+      // Magic-byte validation catches disguised HTML/EXE files
+      const pngMagic = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
+      const fakePngHtml = Buffer.from('<script>alert(1)</script>', 'utf8');
+      const pdfMagic = Buffer.from('%PDF-1.7\n...', 'utf8');
+      const exeAsTxt = Buffer.from([0x4d, 0x5a, 0x90, 0x00]);
+
+      expect(validateAttachmentMagicBytes(pngMagic, '.png')).toEqual({ valid: true, kind: 'image' });
+      expect(validateAttachmentMagicBytes(fakePngHtml, '.png').valid).toBe(false);
+      expect(validateAttachmentMagicBytes(pdfMagic, '.pdf')).toEqual({ valid: true, kind: 'file' });
+      expect(validateAttachmentMagicBytes(exeAsTxt, '.txt').valid).toBe(false);
+    });
+
+    it('issues single-use SSE stream tickets (rejects replay and blocks super_admin)', async () => {
+      expect(() =>
+        MessengerService.createStreamTicket(SUPER_ADMIN_ID, TENANT_A, 'super_admin')
+      ).toThrow(MessengerError);
+
+      const ticket = MessengerService.createStreamTicket(LOCAL_ADMIN_A_ID, TENANT_A, 'local_admin');
+      expect(ticket).toMatch(/^[0-9a-f]{48}$/i);
+
+      const firstUse = await MessengerService.consumeStreamTicket(ticket);
+      expect(firstUse).toMatchObject({
+        userId: LOCAL_ADMIN_A_ID,
+        tenantId: TENANT_A,
+        role: 'local_admin',
+      });
+
+      // Second use fails immediately (single-use)
+      const replay = await MessengerService.consumeStreamTicket(ticket);
+      expect(replay).toBeNull();
+    });
+
+    it('updates last_read_at and broadcasts real-time conversation_read SSE events for Seen receipts', async () => {
+      const dmId = '99999999-9999-4999-8999-999999999905';
+      db.conversations.push({ id: dmId, tenant_id: TENANT_A, type: 'direct' });
+      db.conversation_participants.push(
+        { conversation_id: dmId, user_id: LOCAL_ADMIN_A_ID, last_read_at: '2026-11-20T08:00:00.000Z' },
+        { conversation_id: dmId, user_id: TRAINEE_TA_ONLY_ID, last_read_at: '2026-11-20T08:00:00.000Z' }
+      );
+
+      let readEvent: any = null;
+      const onRead = (data: any) => {
+        readEvent = data;
+      };
+      messengerEvents.on('conversation_read', onRead);
+
+      try {
+        const receipt = await MessengerService.markAsRead(
+          dmId,
+          TRAINEE_TA_ONLY_ID,
+          TENANT_A,
+          'trainee',
+          { emitEvent: true }
+        );
+        expect(receipt.conversationId).toBe(dmId);
+        expect(receipt.userId).toBe(TRAINEE_TA_ONLY_ID);
+        expect(readEvent).toMatchObject({
+          conversationId: dmId,
+          tenantId: TENANT_A,
+          userId: TRAINEE_TA_ONLY_ID,
+          lastReadAt: receipt.lastReadAt,
+          recipients: [LOCAL_ADMIN_A_ID, TRAINEE_TA_ONLY_ID],
+        });
+
+        const list = await MessengerService.listUserConversations(
+          LOCAL_ADMIN_A_ID,
+          TENANT_A,
+          'local_admin'
+        );
+        const dmRow = list.find((c: any) => c.id === dmId);
+        expect(dmRow?.otherUser?.lastReadAt).toBe(receipt.lastReadAt);
+      } finally {
+        messengerEvents.off('conversation_read', onRead);
       }
     });
   });
@@ -658,8 +911,8 @@ describe('MessengerService', () => {
         { conversation_id: convId, user_id: TRAINEE_TA_ONLY_ID }
       );
 
-      // Warm user profile cache
-      await resolveUserDetails([LOCAL_ADMIN_A_ID]);
+      // Warm user profile cache for Tenant A
+      await resolveUserDetails([LOCAL_ADMIN_A_ID], { tenantId: TENANT_A });
       queryLog = [];
 
       let emitted: any = null;
@@ -669,7 +922,14 @@ describe('MessengerService', () => {
       messengerEvents.on('new_message', onMsg);
 
       try {
-        const saved = await MessengerService.sendMessage(convId, LOCAL_ADMIN_A_ID, 'Instant hello');
+        const saved = await MessengerService.sendMessage(
+          convId,
+          LOCAL_ADMIN_A_ID,
+          'Instant hello',
+          undefined,
+          TENANT_A,
+          'local_admin'
+        );
         expect(saved.senderName).toBe('Local Admin');
         expect(saved.content).toBe('Instant hello');
         expect(emitted?.recipients).toEqual([LOCAL_ADMIN_A_ID, TRAINEE_TA_ONLY_ID]);
@@ -716,12 +976,14 @@ describe('MessengerService', () => {
         }
       );
 
-      await resolveUserDetails([LOCAL_ADMIN_A_ID, TRAINEE_TA_ONLY_ID]);
+      await resolveUserDetails([LOCAL_ADMIN_A_ID, TRAINEE_TA_ONLY_ID], { tenantId: TENANT_A });
       queryLog = [];
 
       const { conversation, messages } = await MessengerService.getConversationWithMessages(
         convId,
-        LOCAL_ADMIN_A_ID
+        LOCAL_ADMIN_A_ID,
+        TENANT_A,
+        'local_admin'
       );
 
       expect(conversation.title).toBe('Juan Dela Cruz');
@@ -732,11 +994,11 @@ describe('MessengerService', () => {
       expect(queryLog.filter((q) => q.table === 'users')).toHaveLength(0);
     });
 
-    it('caches resolveUserDetails for 5 minutes and skips redundant Program GC sync within 60s unless forceSync=true', async () => {
-      // 1. User profile TTL cache hit
-      await resolveUserDetails([TRAINEE_TA_ONLY_ID]);
+    it('caches resolveUserDetails per tenant for 5 minutes and skips redundant Program GC sync within 60s unless forceSync=true', async () => {
+      // 1. User profile TTL cache hit (scoped per tenant)
+      await resolveUserDetails([TRAINEE_TA_ONLY_ID], { tenantId: TENANT_A });
       queryLog = [];
-      const cachedDetails = await resolveUserDetails([TRAINEE_TA_ONLY_ID]);
+      const cachedDetails = await resolveUserDetails([TRAINEE_TA_ONLY_ID], { tenantId: TENANT_A });
       expect(cachedDetails[TRAINEE_TA_ONLY_ID].name).toBe('Juan Dela Cruz');
       expect(queryLog).toHaveLength(0);
 

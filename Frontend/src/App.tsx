@@ -17,6 +17,7 @@ import { toast } from 'sonner';
 import ErrorBoundary from './components/ErrorBoundary';
 import { logger } from './utils/logger';
 import PWAInstallPrompt from './components/PWAInstallPrompt';
+import PWANotificationPrompt from './components/PWANotificationPrompt';
 import OfflineIndicator from './components/OfflineIndicator';
 import OverdueNotification from './components/OverdueNotification';
 import { initializeWebVitals, enableWebVitalsLogging, onWebVital } from './utils/webVitals';
@@ -95,14 +96,29 @@ function RegisterRedirect() {
   return null;
 }
 
-// Router wrapper to track page changes for performance monitoring
+// Router wrapper to track page changes and handle Service Worker notification deep-links
 function AppRoutes() {
   const location = useLocation();
+  const navigate = useNavigate();
 
   useEffect(() => {
     // Update performance logger with new page path
     performanceLogger.setPagePath(location.pathname);
   }, [location.pathname]);
+
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+    const handleSwMessage = (event: MessageEvent) => {
+      if (event.data?.type === 'NOTIFICATION_NAVIGATE' && typeof event.data.url === 'string') {
+        const target = event.data.url.startsWith('/') ? event.data.url : '/';
+        navigate(target);
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', handleSwMessage);
+    return () => {
+      navigator.serviceWorker.removeEventListener('message', handleSwMessage);
+    };
+  }, [navigate]);
 
   return null;
 }
@@ -178,6 +194,7 @@ export default function App() {
                 <AppRoutes />
                 <OfflineIndicator />
                 <PWAInstallPrompt />
+                <PWANotificationPrompt />
                 <OverdueNotification />
                 <RouteErrorBoundary>
                 <Routes>
@@ -218,7 +235,7 @@ export default function App() {
                   <Route path="/account-management"    element={<ProtectedRoute><AccountManagementPage /></ProtectedRoute>} />
                   <Route path="/non-attendance-dates"  element={<ProtectedRoute><NonAttendanceDatesPage /></ProtectedRoute>} />
                   <Route path="/registrations"        element={<ProtectedRoute><RegistrationsPage /></ProtectedRoute>} />
-                  <Route path="/messages"             element={<ProtectedRoute><MessagesPage /></ProtectedRoute>} />
+                  <Route path="/messages"             element={<ProtectedRoute allowedRoles={['local_admin', 'staff_training_coordinator', 'staff_inventory_manager', 'trainee']}><MessagesPage /></ProtectedRoute>} />
 
                   {/* ── Trainee-only Routes ── */}
                   <Route path="/trainee/dashboard"    element={<ProtectedRoute allowedRoles={['trainee']}><TraineeDashboardPage /></ProtectedRoute>} />

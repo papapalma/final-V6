@@ -1,9 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { handleOptionsRequest, addCorsHeaders } from '@/middleware/cors';
-import { verifyToken } from '@/lib/auth';
-import { verifySupabaseAccessToken, resolveAppUserFromSupabaseIdentity } from '@/lib/supabase-auth';
-import { getAuthConfigCached } from '@/lib/config';
-import { messengerEvents } from '@/services/messengerService';
+import { authenticateUser } from '@/middleware/auth';
+import { isValidUuid, messengerEvents, MessengerService } from '@/services/messengerService';
 
 export function OPTIONS(request: NextRequest) {
   return handleOptionsRequest(request);
@@ -11,41 +9,67 @@ export function OPTIONS(request: NextRequest) {
 
 /**
  * GET /api/messages/stream
- * Server-Sent Events (SSE) real-time feed for active user
+ * Server-Sent Events (SSE) real-time feed authenticated via single-use ticket
+ * or full Bearer auth (with revocation + soft-delete verification).
  */
 export async function GET(request: NextRequest) {
   const { searchParams } = new URL(request.url);
-  const tokenFromQuery = searchParams.get('token');
-  const authHeader = request.headers.get('authorization');
-  const token = tokenFromQuery || (authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : null);
 
-  if (!token) {
-    return new Response('Unauthorized: Token missing', { status: 401 });
+  // Security: Reject legacy raw JWT in URL query params (prevents token leakage in logs/referrer)
+  if (searchParams.has('token')) {
+    return new Response(
+      'Unauthorized: Raw token query parameter is not accepted; request a one-time stream ticket',
+      { status: 401 }
+    );
   }
 
   let userId: string | null = null;
-  const config = getAuthConfigCached();
+  let userTenantId: string | null = null;
+  let userRole: string | null = null;
 
-  if (config.supabaseJwtVerification) {
-    const identity = await verifySupabaseAccessToken(token);
-    if (identity) {
-      const appUser = await resolveAppUserFromSupabaseIdentity(identity);
-      if (appUser) userId = appUser.id;
+  const ticket = searchParams.get('ticket');
+  if (ticket) {
+    const entry = await MessengerService.consumeStreamTicket(ticket);
+    if (!entry) {
+      return new Response('Unauthorized: Invalid or expired stream ticket', { status: 401 });
     }
+    userId = entry.userId;
+    userTenantId = entry.tenantId;
+    userRole = entry.role;
+  } else {
+    const payload = await authenticateUser(request);
+    if (!payload) {
+      return new Response('Unauthorized: Authentication required', { status: 401 });
+    }
+    userId = payload.userId;
+    userTenantId = payload.tenantId;
+    userRole = payload.role;
   }
 
-  if (!userId) {
-    const payload = verifyToken(token);
-    if (payload) userId = payload.userId;
+  if (userRole === 'super_admin') {
+    return new Response('Forbidden: Messenger is disabled for Super Admin accounts', {
+      status: 403,
+    });
   }
 
-  if (!userId) {
-    return new Response('Unauthorized: Invalid token', { status: 401 });
+  if (!userId || !isValidUuid(userTenantId)) {
+    return new Response('Forbidden: Valid organization tenant context is required', { status: 403 });
   }
 
   const encoder = new TextEncoder();
   const currentUserId = userId;
+  const currentTenantId = userTenantId;
   let cleanupRef: (() => void) | null = null;
+
+  const isScopedToUser = (data: { tenantId?: string; recipients?: string[] }): boolean => {
+    if (!Array.isArray(data.recipients) || !data.recipients.includes(currentUserId)) {
+      return false;
+    }
+    if (data.tenantId && data.tenantId.toLowerCase() !== currentTenantId.toLowerCase()) {
+      return false;
+    }
+    return true;
+  };
 
   const stream = new ReadableStream({
     start(controller) {
@@ -61,6 +85,7 @@ export async function GET(request: NextRequest) {
         }
         messengerEvents.off('new_message', onNewMessage);
         messengerEvents.off('message_unsend', onMessageUnsend);
+        messengerEvents.off('conversation_read', onConversationRead);
       };
       cleanupRef = cleanup;
 
@@ -73,19 +98,32 @@ export async function GET(request: NextRequest) {
         }
       };
 
-      // Send initial connection event
-      safeEnqueue(`event: connected\ndata: {"userId": "${currentUserId}"}\n\n`);
+      safeEnqueue(`event: connected\ndata: ${JSON.stringify({ userId: currentUserId })}\n\n`);
 
-      // Handle new message event scoped to conversation recipients
-      const onNewMessage = (data: { conversationId: string; message: any; recipients: string[] }) => {
-        if (Array.isArray(data.recipients) && data.recipients.includes(currentUserId)) {
-          safeEnqueue(`event: new_message\ndata: ${JSON.stringify(data)}\n\n`);
+      // Strip internal recipients + tenantId from emitted SSE payloads
+      const onNewMessage = (data: {
+        conversationId: string;
+        tenantId?: string;
+        message: any;
+        recipients: string[];
+      }) => {
+        if (isScopedToUser(data)) {
+          safeEnqueue(
+            `event: new_message\ndata: ${JSON.stringify({
+              conversationId: data.conversationId,
+              message: data.message,
+            })}\n\n`
+          );
         }
       };
 
-      // Handle unsend event scoped strictly to conversation recipients
-      const onMessageUnsend = (data: { conversationId: string; messageId: string; recipients?: string[] }) => {
-        if (Array.isArray(data.recipients) && data.recipients.includes(currentUserId)) {
+      const onMessageUnsend = (data: {
+        conversationId: string;
+        tenantId?: string;
+        messageId: string;
+        recipients?: string[];
+      }) => {
+        if (isScopedToUser(data)) {
           safeEnqueue(
             `event: message_unsend\ndata: ${JSON.stringify({
               conversationId: data.conversationId,
@@ -95,15 +133,32 @@ export async function GET(request: NextRequest) {
         }
       };
 
+      const onConversationRead = (data: {
+        conversationId: string;
+        tenantId?: string;
+        userId: string;
+        lastReadAt: string;
+        recipients?: string[];
+      }) => {
+        if (isScopedToUser(data)) {
+          safeEnqueue(
+            `event: conversation_read\ndata: ${JSON.stringify({
+              conversationId: data.conversationId,
+              userId: data.userId,
+              lastReadAt: data.lastReadAt,
+            })}\n\n`
+          );
+        }
+      };
+
       messengerEvents.on('new_message', onNewMessage);
       messengerEvents.on('message_unsend', onMessageUnsend);
+      messengerEvents.on('conversation_read', onConversationRead);
 
-      // Keep-alive heartbeat every 20 seconds
       heartbeatInterval = setInterval(() => {
         safeEnqueue(': heartbeat\n\n');
       }, 20000);
 
-      // Cleanup when client disconnects
       request.signal.addEventListener('abort', cleanup);
     },
     cancel() {

@@ -25,15 +25,99 @@ export interface PushSubscriptionData {
 // Initialization
 // ============================================================================
 
+export interface PushSubscriptionState {
+  supported: boolean;
+  permission: NotificationPermission | 'unsupported';
+  subscribed: boolean;
+  requiresIosInstall: boolean;
+}
+
+let syncInFlight: Promise<void> | null = null;
+
+function isIosNonStandalone(): boolean {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
+  const ios = /iPad|iPhone|iPod/.test(navigator.userAgent) && !(window as any).MSStream;
+  if (!ios) return false;
+  const standalone =
+    window.matchMedia?.('(display-mode: standalone)')?.matches ||
+    (navigator as any).standalone === true;
+  return !standalone;
+}
+
+/**
+ * Safely retrieve an active ServiceWorkerRegistration without hanging forever
+ * on `navigator.serviceWorker.ready` when no SW is registered (e.g., Vite dev mode).
+ */
+async function getActiveServiceWorkerRegistration(
+  timeoutMs = 2000
+): Promise<ServiceWorkerRegistration | null> {
+  if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) {
+    return null;
+  }
+
+  try {
+    if (typeof navigator.serviceWorker.getRegistration === 'function') {
+      const existing = await navigator.serviceWorker.getRegistration();
+      if (!existing) {
+        return null;
+      }
+      if (existing.active) {
+        return existing;
+      }
+    }
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race<ServiceWorkerRegistration | null>([
+        navigator.serviceWorker.ready,
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => resolve(null), timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Check if the browser supports push notifications
  */
 export function isPushNotificationSupported(): boolean {
   return (
+    typeof window !== 'undefined' &&
+    typeof navigator !== 'undefined' &&
     'serviceWorker' in navigator &&
     'PushManager' in window &&
     'Notification' in window
   );
+}
+
+/**
+ * Return the current device's push notification capability and subscription state.
+ */
+export async function getPushSubscriptionState(): Promise<PushSubscriptionState> {
+  const requiresIosInstall = isIosNonStandalone();
+  const supported = isPushNotificationSupported();
+  if (!supported) {
+    return {
+      supported: false,
+      permission: 'unsupported',
+      subscribed: false,
+      requiresIosInstall,
+    };
+  }
+
+  const permission = Notification.permission;
+  const subscribed = permission === 'granted' ? await hasActivePushSubscription() : false;
+  return {
+    supported: true,
+    permission,
+    subscribed,
+    requiresIosInstall,
+  };
 }
 
 /**
@@ -90,8 +174,12 @@ export async function subscribeToPushNotifications(): Promise<string | null> {
       return null;
     }
 
-    // Get service worker registration
-    const registration = await navigator.serviceWorker.ready;
+    // Get active service worker registration without hanging when none is registered
+    const registration = await getActiveServiceWorkerRegistration(4000);
+    if (!registration) {
+      logger.warn('[PUSH] No active service worker registration available');
+      return null;
+    }
 
     // Fetch VAPID public key from backend via authenticated API client
     const vapidResponse = await api.get<{ vapidKey: string }>('/push-subscriptions/vapid');
@@ -151,28 +239,40 @@ export async function subscribeToPushNotifications(): Promise<string | null> {
 }
 
 /**
- * Unsubscribe a device from push notifications
+ * Unsubscribe a device from push notifications.
+ * When `subscriptionId` is omitted, looks up and deletes the backend subscription
+ * matching this device's current PushManager endpoint.
  */
-export async function unsubscribeFromPushNotifications(subscriptionId: string): Promise<boolean> {
+export async function unsubscribeFromPushNotifications(subscriptionId?: string): Promise<boolean> {
   try {
     if (!isPushNotificationSupported()) {
       return false;
     }
 
-    // Remove subscription from service worker
-    const registration = await navigator.serviceWorker.ready;
-    const pushSubscription = await registration.pushManager.getSubscription();
+    const registration = await getActiveServiceWorkerRegistration(1500);
+    const pushSubscription = registration
+      ? await registration.pushManager.getSubscription()
+      : null;
+    const currentEndpoint = pushSubscription?.endpoint || null;
+
+    let targetId = subscriptionId;
+    if (!targetId && currentEndpoint) {
+      const serverSubs = await getUserPushSubscriptions();
+      const matched = serverSubs.find((s) => s.endpoint === currentEndpoint);
+      targetId = matched?.id;
+    }
 
     if (pushSubscription) {
       await pushSubscription.unsubscribe();
       logger.debug('[PUSH] Unsubscribed from browser push manager');
     }
 
-    // Notify backend
-    await api.delete(`/push-subscriptions/${subscriptionId}`);
+    if (targetId) {
+      await api.delete(`/push-subscriptions/${targetId}`);
+      logger.info('[PUSH] Unsubscribed from push notifications', { subscriptionId: targetId });
+    }
 
-    logger.info('[PUSH] Unsubscribed from push notifications', { subscriptionId });
-    return true;
+    return Boolean(pushSubscription || targetId);
   } catch (error: any) {
     logger.error('[PUSH] Error unsubscribing from push notifications', {
       error: error?.message,
@@ -207,8 +307,10 @@ export async function hasActivePushSubscription(): Promise<boolean> {
       return false;
     }
 
-    const registration = await navigator.serviceWorker.ready;
-    const pushSubscription = await registration.pushManager.getSubscription();
+    const registration = await getActiveServiceWorkerRegistration(1500);
+    const pushSubscription = registration
+      ? await registration.pushManager.getSubscription()
+      : null;
 
     return pushSubscription !== null;
   } catch (error) {
@@ -226,8 +328,10 @@ export async function getCurrentDevicePushEndpoint(): Promise<string | null> {
       return null;
     }
 
-    const registration = await navigator.serviceWorker.ready;
-    const pushSubscription = await registration.pushManager.getSubscription();
+    const registration = await getActiveServiceWorkerRegistration(1500);
+    const pushSubscription = registration
+      ? await registration.pushManager.getSubscription()
+      : null;
 
     return pushSubscription?.endpoint || null;
   } catch (error) {
@@ -237,40 +341,55 @@ export async function getCurrentDevicePushEndpoint(): Promise<string | null> {
 }
 
 /**
- * Sync push subscriptions - subscribe if permission granted, otherwise cleanup
- * This should be called when notification permissions change
+ * Sync push subscriptions - ensure THIS device's endpoint is registered if
+ * permission is granted, otherwise clean up if denied. Deduplicated in-flight.
  */
 export async function syncPushSubscriptions(): Promise<void> {
-  try {
-    if (!isPushNotificationSupported()) {
-      return;
-    }
+  if (syncInFlight) {
+    return syncInFlight;
+  }
 
-    if (Notification.permission === 'granted') {
-      // Ensure the browser push subscription is registered in the backend DB
-      const [hasBrowserSub, serverSubs] = await Promise.all([
-        hasActivePushSubscription(),
-        getUserPushSubscriptions(),
-      ]);
-      const hasActiveServerSub = serverSubs.some((s) => s.isActive);
-
-      if (!hasBrowserSub || !hasActiveServerSub) {
-        logger.info('[PUSH] Syncing: registering push subscription with backend');
-        await subscribeToPushNotifications();
+  syncInFlight = (async () => {
+    try {
+      if (!isPushNotificationSupported()) {
+        return;
       }
-    } else if (Notification.permission === 'denied') {
-      // Cleanup: unsubscribe if permission was revoked
-      logger.info('[PUSH] Syncing: unsubscribing due to denied permission');
-      const subscriptions = await getUserPushSubscriptions();
-      for (const sub of subscriptions) {
-        if (sub.isActive) {
+
+      if (Notification.permission === 'granted') {
+        const [currentEndpoint, serverSubs] = await Promise.all([
+          getCurrentDevicePushEndpoint(),
+          getUserPushSubscriptions(),
+        ]);
+
+        const hasThisDeviceOnServer = Boolean(
+          currentEndpoint &&
+            serverSubs.some((s) => s.isActive && s.endpoint === currentEndpoint)
+        );
+
+        if (!currentEndpoint || !hasThisDeviceOnServer) {
+          logger.info('[PUSH] Syncing: registering current device push subscription with backend');
+          await subscribeToPushNotifications();
+        }
+      } else if (Notification.permission === 'denied') {
+        // Cleanup: unsubscribe if permission was revoked
+        logger.info('[PUSH] Syncing: unsubscribing due to denied permission');
+        const currentEndpoint = await getCurrentDevicePushEndpoint();
+        const subscriptions = await getUserPushSubscriptions();
+        const toRemove = currentEndpoint
+          ? subscriptions.filter((s) => s.isActive && s.endpoint === currentEndpoint)
+          : subscriptions.filter((s) => s.isActive);
+        for (const sub of toRemove) {
           await unsubscribeFromPushNotifications(sub.id);
         }
       }
+    } catch (error) {
+      logger.error('[PUSH] Error syncing push subscriptions', { error });
     }
-  } catch (error) {
-    logger.error('[PUSH] Error syncing push subscriptions', { error });
-  }
+  })().finally(() => {
+    syncInFlight = null;
+  });
+
+  return syncInFlight;
 }
 
 // ============================================================================

@@ -1,7 +1,7 @@
 import { NextRequest } from 'next/server';
 import { handleOptionsRequest, corsResponse } from '@/middleware/cors';
 import { requireAuthAsync } from '@/middleware/auth';
-import { MessengerService } from '@/services/messengerService';
+import { MessengerService, MessengerError } from '@/services/messengerService';
 import { logger } from '@/utils/logger';
 import { errorResponse, successResponse } from '@/utils/responses';
 
@@ -26,6 +26,9 @@ export async function GET(request: NextRequest) {
     return corsResponse(successResponse(contacts), request);
   } catch (error: any) {
     logger.error('Error fetching messenger contacts', { error });
-    return corsResponse(errorResponse(error.message || 'Failed to fetch contacts', 500), request);
+    const isMessengerErr = error instanceof MessengerError;
+    const status = isMessengerErr ? error.statusCode : 500;
+    const message = isMessengerErr ? error.message : 'Failed to fetch contacts';
+    return corsResponse(errorResponse(message, status), request);
   }
 }

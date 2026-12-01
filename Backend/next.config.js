@@ -1,5 +1,16 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
+  async rewrites() {
+    return {
+      // Force legacy messenger upload paths through the authenticated participant-gated proxy
+      beforeFiles: [
+        {
+          source: '/uploads/:tenantId/messenger/:path*',
+          destination: '/api/files/:tenantId/messenger/:path*',
+        },
+      ],
+    };
+  },
   async headers() {
     return [
       // Security headers applied to every response (SEC-16, Req 21.6, 21.7)

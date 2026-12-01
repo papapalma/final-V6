@@ -3,9 +3,10 @@ import { motion, useReducedMotion } from 'motion/react';
 import { useMessenger } from '../../contexts/MessengerContext';
 import { useAuth } from '../../contexts/AuthContext';
 import { messengerApi, UserSummary } from '../../services/messengerService';
+import { isLatestConversationMessageSeen } from '../../utils/messengerSeen';
 import { getFileUrl } from '../../services/api';
 import { formatDistanceToNow } from 'date-fns';
-import { Search, Plus, Users, MessageSquare, Loader2 } from 'lucide-react';
+import { Search, Plus, Users, MessageSquare, Loader2, Check, CheckCheck, X } from 'lucide-react';
 import { Avatar, AvatarFallback, AvatarImage } from '../ui/avatar';
 import { Badge } from '../ui/badge';
 import { Button } from '../ui/button';
@@ -13,6 +14,7 @@ import { Input } from '../ui/input';
 import { NotificationBadge, formatBadgeAriaLabel } from '../ui/notification-badge';
 import {
   Dialog,
+  DialogClose,
   DialogContent,
   DialogHeader,
   DialogTitle,
@@ -40,9 +42,9 @@ export const ConversationList: React.FC<ConversationListProps> = ({
   const [contactError, setContactError] = useState<string | null>(null);
   const [startingContactId, setStartingContactId] = useState<string | null>(null);
 
-  // Filter contacts by search query and sort staff/admin first
+  // Filter contacts by search query, defensively exclude super_admin, and sort staff/admin first
   const filteredContacts = useMemo(() => {
-    let list = contacts;
+    let list = contacts.filter((c) => c.role !== 'super_admin');
     if (contactSearchQuery.trim()) {
       const q = contactSearchQuery.toLowerCase();
       list = list.filter(
@@ -60,6 +62,13 @@ export const ConversationList: React.FC<ConversationListProps> = ({
       return (a.name || '').localeCompare(b.name || '');
     });
   }, [contacts, contactSearchQuery]);
+
+  const groupedContacts = useMemo(() => {
+    return {
+      staff: filteredContacts.filter((c) => c.role !== 'trainee'),
+      trainees: filteredContacts.filter((c) => c.role === 'trainee'),
+    };
+  }, [filteredContacts]);
 
   // Filter conversations
   const filteredConversations = useMemo(() => {
@@ -292,6 +301,19 @@ export const ConversationList: React.FC<ConversationListProps> = ({
                     <p className="truncate text-xs text-muted-foreground">
                       {conv.latestMessage ? (
                         <span>
+                          {conv.latestMessage.senderId === user?.id && (
+                            isLatestConversationMessageSeen(conv, user?.id) ? (
+                              <CheckCheck
+                                className="mr-1 inline size-3.5 text-primary align-text-bottom"
+                                aria-label="Seen"
+                              />
+                            ) : (
+                              <Check
+                                className="mr-1 inline size-3.5 text-muted-foreground/75 align-text-bottom"
+                                aria-label="Sent"
+                              />
+                            )
+                          )}
                           <strong className="font-semibold text-foreground/80">
                             {conv.latestMessage.senderId === user?.id
                               ? 'You: '
@@ -318,37 +340,59 @@ export const ConversationList: React.FC<ConversationListProps> = ({
         )}
       </div>
 
-      {/* New Chat Contacts Modal */}
+      {/* Apple-crafted New Chat Contacts Modal */}
       <Dialog open={showNewChatModal} onOpenChange={setShowNewChatModal}>
-        <DialogContent className="w-[92vw] sm:max-w-md">
-          <DialogHeader>
-            <div className="flex items-center justify-between gap-2 pr-8">
-              <DialogTitle className="flex items-center gap-2 text-base font-bold text-foreground">
-                <Plus className="size-4 text-primary" />
-                <span>Start a Direct Message</span>
-              </DialogTitle>
-              {!loadingContacts && contacts.length > 0 && (
-                <Badge variant="secondary" className="text-xs font-semibold">
-                  {contacts.length} Contacts
-                </Badge>
-              )}
-            </div>
-          </DialogHeader>
+        <DialogContent
+          hideCloseButton
+          className="w-[92vw] gap-0 overflow-hidden p-0 sm:max-w-md"
+        >
+          {/* Translucent Sticky Header & Search */}
+          <div className="border-b border-border/80 bg-card/90 px-6 pt-5 pb-4 backdrop-blur-md">
+            <DialogHeader className="flex flex-row items-center justify-between gap-3 text-left">
+              <div className="flex min-w-0 items-center gap-2.5">
+                <div className="flex size-8 shrink-0 items-center justify-center rounded-xl bg-primary/10 text-primary">
+                  <Plus className="size-4" />
+                </div>
+                <div className="min-w-0">
+                  <DialogTitle className="text-base font-bold leading-tight text-foreground">
+                    Start a Direct Message
+                  </DialogTitle>
+                  {!loadingContacts && filteredContacts.length > 0 && (
+                    <p className="mt-0.5 text-xs text-muted-foreground tabular-nums">
+                      {filteredContacts.length}{' '}
+                      {filteredContacts.length === 1 ? 'contact' : 'contacts'} in your organization
+                    </p>
+                  )}
+                </div>
+              </div>
+              <DialogClose asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  aria-label="Close new chat dialog"
+                  className="size-11 shrink-0 rounded-xl text-muted-foreground hover:bg-muted hover:text-foreground sm:size-9"
+                >
+                  <X className="size-4" />
+                </Button>
+              </DialogClose>
+            </DialogHeader>
 
-          {/* Contact Search Box */}
-          <div className="relative">
-            <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
-            <Input
-              type="text"
-              value={contactSearchQuery}
-              onChange={(e) => setContactSearchQuery(e.target.value)}
-              placeholder="Search staff, admin, or trainee name..."
-              aria-label="Search contacts"
-              className="pl-10"
-            />
+            {/* Contact Search Box */}
+            <div className="relative mt-4">
+              <Search className="pointer-events-none absolute left-3.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                type="text"
+                value={contactSearchQuery}
+                onChange={(e) => setContactSearchQuery(e.target.value)}
+                placeholder="Search staff, admin, or trainee name..."
+                aria-label="Search contacts"
+                className="h-10 rounded-xl border-border bg-muted/50 pl-10 pr-3.5 text-base md:text-sm focus-visible:bg-card"
+              />
+            </div>
           </div>
 
-          <div className="flex max-h-80 flex-col gap-2 overflow-y-auto pr-1">
+          <div className="max-h-[56vh] overflow-y-auto px-4 py-3 overscroll-contain">
             {loadingContacts ? (
               <div className="flex flex-col items-center gap-2 px-6 py-12">
                 <Loader2 className="size-6 animate-spin text-primary" />
@@ -376,58 +420,76 @@ export const ConversationList: React.FC<ConversationListProps> = ({
                 </p>
               </div>
             ) : (
-              filteredContacts.map((contact) => {
-                const isStaff = contact.role !== 'trainee';
-                const isStarting = startingContactId === contact.id;
-                return (
-                  <button
-                    key={contact.id}
-                    type="button"
-                    disabled={Boolean(startingContactId)}
-                    onClick={() => handleSelectContact(contact.id)}
-                    className="messenger-press-row flex w-full items-center justify-between gap-3 rounded-xl border border-border bg-transparent px-3.5 py-2.5 text-left hover:border-primary/40 hover:bg-muted/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
-                  >
-                    <div className="flex min-w-0 items-center gap-3">
-                      <Avatar className="size-10 shrink-0 border border-border">
-                        <AvatarImage src={contact.avatar ? getFileUrl(contact.avatar) : undefined} />
-                        <AvatarFallback
-                          className={`text-xs font-bold text-white ${
-                            isStaff
-                              ? 'bg-gradient-to-br from-blue-600 to-indigo-600'
-                              : 'bg-gradient-to-br from-emerald-600 to-teal-600'
-                          }`}
-                        >
-                          {(contact.name || 'U').slice(0, 2).toUpperCase()}
-                        </AvatarFallback>
-                      </Avatar>
-                      <div className="min-w-0 text-left">
-                        <p className="truncate text-sm font-semibold text-foreground">
-                          {contact.name}
-                        </p>
-                        <p className="truncate text-xs text-muted-foreground">
-                          {contact.email}
-                        </p>
-                      </div>
-                    </div>
-                    <Badge
-                      variant="outline"
-                      className={`shrink-0 capitalize text-[10px] font-semibold ${
-                        isStaff
-                          ? 'border-blue-200 bg-blue-50 text-blue-700 dark:border-blue-800 dark:bg-blue-950/50 dark:text-blue-300'
-                          : 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300'
+              [
+                { label: 'Staff & Administrators', items: groupedContacts.staff },
+                { label: 'Trainees', items: groupedContacts.trainees },
+              ]
+                .filter((section) => section.items.length > 0)
+                .map((section, sectionIdx) => (
+                  <div key={section.label}>
+                    <h3
+                      className={`px-1 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground ${
+                        sectionIdx === 0 ? 'mt-1 mb-2' : 'mt-5 mb-2'
                       }`}
                     >
-                      {isStarting ? (
-                        <Loader2 className="size-3 animate-spin" />
-                      ) : contact.role ? (
-                        contact.role.replace(/_/g, ' ')
-                      ) : (
-                        'User'
-                      )}
-                    </Badge>
-                  </button>
-                );
-              })
+                      {section.label} ({section.items.length})
+                    </h3>
+                    <div className="flex flex-col gap-1.5">
+                      {section.items.map((contact) => {
+                        const isStaff = contact.role !== 'trainee';
+                        const isStarting = startingContactId === contact.id;
+                        return (
+                          <button
+                            key={contact.id}
+                            type="button"
+                            disabled={Boolean(startingContactId)}
+                            onClick={() => handleSelectContact(contact.id)}
+                            className="messenger-press-row flex min-h-12 w-full items-center justify-between gap-3 rounded-xl border border-border/80 bg-transparent px-3.5 py-2.5 text-left hover:border-primary/40 hover:bg-muted/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+                          >
+                            <div className="flex min-w-0 items-center gap-3">
+                              <Avatar className="size-10 shrink-0 border border-border">
+                                <AvatarImage src={contact.avatar ? getFileUrl(contact.avatar) : undefined} />
+                                <AvatarFallback
+                                  className={`text-xs font-bold text-white ${
+                                    isStaff
+                                      ? 'bg-gradient-to-br from-blue-600 to-indigo-600'
+                                      : 'bg-gradient-to-br from-emerald-600 to-teal-600'
+                                  }`}
+                                >
+                                  {(contact.name || 'U').slice(0, 2).toUpperCase()}
+                                </AvatarFallback>
+                              </Avatar>
+                              <div className="min-w-0 text-left">
+                                <p className="truncate text-sm font-semibold text-foreground">
+                                  {contact.name}
+                                </p>
+                                <p className="truncate text-xs text-muted-foreground">
+                                  {contact.email}
+                                </p>
+                              </div>
+                            </div>
+                            <Badge
+                              variant="outline"
+                              className={`shrink-0 capitalize text-[10px] font-semibold ${
+                                isStaff
+                                  ? 'border-blue-200 bg-blue-50 text-blue-700 dark:border-blue-800 dark:bg-blue-950/50 dark:text-blue-300'
+                                  : 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300'
+                              }`}
+                            >
+                              {isStarting ? (
+                                <Loader2 className="size-3 animate-spin" />
+                              ) : contact.role ? (
+                                contact.role.replace(/_/g, ' ')
+                              ) : (
+                                'User'
+                              )}
+                            </Badge>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))
             )}
           </div>
         </DialogContent>

@@ -22,7 +22,6 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import {
-  requestNotificationPermission,
   canInstallPWA,
   promptPWAInstall,
   subscribeInstallPrompt,
@@ -31,18 +30,30 @@ import {
   isStandalone,
   getInstallInstructions,
 } from '../utils/pwa';
+import {
+  getPushSubscriptionState,
+  isPushNotificationSupported,
+  requestNotificationPermission,
+  subscribeToPushNotifications,
+  unsubscribeFromPushNotifications,
+} from '../utils/pushSubscription';
 
 export default function PWAStatus() {
   const [isInstalled, setIsInstalled] = useState(isStandalone());
   const [canInstall, setCanInstall] = useState(canInstallPWA());
   const [showInstructions, setShowInstructions] = useState(false);
   const [isOnline, setIsOnline] = useState(navigator.onLine);
-  const [notificationPermission, setNotificationPermission] = useState(Notification.permission);
+  const [notificationPermission, setNotificationPermission] = useState<NotificationPermission | 'unsupported'>(() =>
+    typeof Notification !== 'undefined' ? Notification.permission : 'unsupported'
+  );
+  const [isPushSubscribed, setIsPushSubscribed] = useState(false);
+  const [togglingPush, setTogglingPush] = useState(false);
   const [storageEstimate, setStorageEstimate] = useState<{ usage: number; quota: number } | null>(null);
   const [serviceWorkerStatus, setServiceWorkerStatus] = useState<'active' | 'installing' | 'waiting' | 'none'>('none');
 
   const instructions = getInstallInstructions();
   const desktopPlatform = isDesktop();
+  const iosNeedsInstall = isIOS() && !isInstalled;
 
   useEffect(() => {
     // Check if installed
@@ -78,6 +89,12 @@ export default function PWAStatus() {
       });
     }
 
+    // Check actual browser push subscription state
+    void getPushSubscriptionState().then((state) => {
+      setNotificationPermission(state.permission);
+      setIsPushSubscribed(state.subscribed);
+    });
+
     // Online/offline listeners
     const handleOnline = () => setIsOnline(true);
     const handleOffline = () => setIsOnline(false);
@@ -92,19 +109,55 @@ export default function PWAStatus() {
     };
   }, []);
 
-  const handleNotificationToggle = async () => {
-    if (notificationPermission === 'granted') {
-      toast.info('Notification permissions are managed in your browser settings');
+  const handleNotificationToggle = async (checked: boolean) => {
+    if (togglingPush) return;
+
+    if (!isPushNotificationSupported()) {
+      toast.info(
+        iosNeedsInstall
+          ? 'Install BMDC to your Home Screen first to enable iOS push notifications.'
+          : 'Push notifications are not supported in this browser.'
+      );
       return;
     }
 
-    const permission = await requestNotificationPermission();
-    setNotificationPermission(permission);
+    setTogglingPush(true);
+    try {
+      if (!checked) {
+        const unsubscribed = await unsubscribeFromPushNotifications();
+        setIsPushSubscribed(false);
+        toast.info(
+          unsubscribed
+            ? 'Push notifications disabled on this device'
+            : 'Notifications are already disabled on this device'
+        );
+        return;
+      }
 
-    if (permission === 'granted') {
-      toast.success('Notifications enabled!');
-    } else if (permission === 'denied') {
-      toast.error('Notifications blocked. Please enable in browser settings.');
+      if (Notification.permission === 'denied') {
+        setNotificationPermission('denied');
+        toast.error('Notifications are blocked. Enable them in your browser/app settings.');
+        return;
+      }
+
+      const granted = await requestNotificationPermission();
+      setNotificationPermission(Notification.permission);
+      if (!granted) {
+        setIsPushSubscribed(false);
+        toast.error('Notifications blocked. Please enable in browser settings.');
+        return;
+      }
+
+      const subId = await subscribeToPushNotifications();
+      const active = Boolean(subId);
+      setIsPushSubscribed(active);
+      if (active) {
+        toast.success('Push notifications enabled for this device!');
+      } else {
+        toast.warning('Permission granted, but device registration will retry automatically.');
+      }
+    } finally {
+      setTogglingPush(false);
     }
   };
 
@@ -318,29 +371,38 @@ export default function PWAStatus() {
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
-            {notificationPermission === 'granted' ? (
+            {isPushSubscribed ? (
               <Bell className="size-5" />
             ) : (
               <BellOff className="size-5" />
             )}
             Notifications
           </CardTitle>
-          <CardDescription>Receive updates and alerts</CardDescription>
+          <CardDescription>Receive real-time updates and background alerts</CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-4">
             <div className="space-y-0.5">
-              <Label htmlFor="notifications">Enable Notifications</Label>
+              <Label htmlFor="notifications">Enable Push Notifications</Label>
               <p className="text-xs text-muted-foreground">
-                Get notified about important updates
+                Get alerts for messages, attendance reminders, announcements, and reviews
               </p>
             </div>
             <Switch
               id="notifications"
-              checked={notificationPermission === 'granted'}
+              checked={isPushSubscribed}
+              disabled={togglingPush || notificationPermission === 'denied' || iosNeedsInstall}
               onCheckedChange={handleNotificationToggle}
             />
           </div>
+
+          {iosNeedsInstall && (
+            <div className="rounded-lg bg-blue-500/10 p-3 border border-blue-500/20">
+              <p className="text-xs text-blue-700 dark:text-blue-300">
+                On iPhone/iPad, tap Share → Add to Home Screen and open the installed app to enable push notifications.
+              </p>
+            </div>
+          )}
 
           {notificationPermission === 'denied' && (
             <div className="rounded-lg bg-red-500/10 p-3 border border-red-500/20">
@@ -350,11 +412,11 @@ export default function PWAStatus() {
             </div>
           )}
 
-          {notificationPermission === 'granted' && (
+          {isPushSubscribed && (
             <div className="rounded-lg bg-green-500/10 p-3 border border-green-500/20">
               <p className="text-xs text-green-700 dark:text-green-300 flex items-center gap-2">
                 <CheckCircle2 className="size-3" />
-                Notifications enabled
+                Push notifications active on this device
               </p>
             </div>
           )}

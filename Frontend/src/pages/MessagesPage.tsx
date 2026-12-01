@@ -1,4 +1,5 @@
-import React from 'react';
+import React, { useEffect } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { useMessenger } from '../contexts/MessengerContext';
 import { ConversationList } from '../components/messenger/ConversationList';
 import { ChatThread } from '../components/messenger/ChatThread';
@@ -7,6 +8,18 @@ import { MessageSquare, ShieldCheck } from 'lucide-react';
 
 export default function MessagesPage() {
   const { activeConversationId, setActiveConversationId } = useMessenger();
+  const [searchParams, setSearchParams] = useSearchParams();
+
+  // Support push-notification deep-links like /messages?conversation=<id>
+  useEffect(() => {
+    const requestedId = searchParams.get('conversation');
+    if (requestedId && requestedId !== activeConversationId) {
+      setActiveConversationId(requestedId);
+      const next = new URLSearchParams(searchParams);
+      next.delete('conversation');
+      setSearchParams(next, { replace: true });
+    }
+  }, [searchParams, activeConversationId, setActiveConversationId, setSearchParams]);
 
   return (
     <DashboardLayout title="Messenger">

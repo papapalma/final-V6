@@ -67,6 +67,21 @@ export function verifyToken(token: string): JWTPayload | null {
   }
 }
 
+/**
+ * Verify JWT signature even if `exp` has elapsed.
+ * Used exclusively by /api/auth/refresh to safely read the prior token's
+ * role and active tenantId without trusting unsigned `jwt.decode()`.
+ */
+export function verifyTokenIgnoreExpiration(token: string): JWTPayload | null {
+  try {
+    return jwt.verify(token, JWT_SECRET as string, {
+      ignoreExpiration: true,
+    }) as JWTPayload;
+  } catch {
+    return null;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Cookie helpers (Req 6.8)
 // ---------------------------------------------------------------------------

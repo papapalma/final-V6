@@ -305,6 +305,13 @@
     -webkit-backdrop-filter: saturate(140%) blur(10px);
   }
 
+  .ds-bottom-nav {
+    background: color-mix(in oklab, var(--card) 88%, transparent);
+    backdrop-filter: saturate(160%) blur(16px);
+    -webkit-backdrop-filter: saturate(160%) blur(16px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
   .ds-page {
     animation: ds-page-enter 280ms var(--ease-standard);
   }
@@ -814,6 +821,13 @@
   }
 
   .landing-glass-card {
+    background: var(--card);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+
+  .ds-topbar,
+  .ds-bottom-nav {
     background: var(--card);
     backdrop-filter: none;
     -webkit-backdrop-filter: none;

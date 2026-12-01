@@ -36,6 +36,8 @@ interface MessengerContextType {
   refreshConversations: (forceSync?: boolean) => Promise<void>;
   startDMWithUser: (userId: string) => Promise<string | null>;
   markConversationReadLocally: (convId: string) => void;
+  markConversationRead: (convId: string) => Promise<void>;
+  readReceiptVersion: number;
   activeMessages: Message[];
   setActiveMessages: React.Dispatch<React.SetStateAction<Message[]>>;
   syncNonce: number;
@@ -120,12 +122,14 @@ function mergeServerMessagesWithPending(serverMessages: Message[], existingMessa
 
 export function MessengerProvider({ children }: { children: ReactNode }) {
   const { user, isAuthenticated } = useAuth();
+  const isMessengerEnabled = Boolean(isAuthenticated && user && user.role !== 'super_admin');
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
   const [activeMessages, setActiveMessages] = useState<Message[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
   const [syncNonce, setSyncNonce] = useState(0);
+  const [readReceiptVersion, setReadReceiptVersion] = useState(0);
 
   // Keep latest activeConversationId and user in refs so SSE & FIFO queues never go stale
   const activeConversationIdRef = useRef<string | null>(activeConversationId);
@@ -142,6 +146,7 @@ export function MessengerProvider({ children }: { children: ReactNode }) {
   const sendQueuesRef = useRef<Map<string, Promise<void>>>(new Map());
   const optimisticSeqRef = useRef<number>(0);
   const lastVisibilitySyncRef = useRef<number>(0);
+  const lastMarkReadAtRef = useRef<Map<string, number>>(new Map());
 
   // Compute total unread count across all conversations
   const totalUnreadCount = useMemo(() => {
@@ -150,7 +155,7 @@ export function MessengerProvider({ children }: { children: ReactNode }) {
 
   const refreshConversations = useCallback(
     async (forceSync?: boolean) => {
-      if (!isAuthenticated) return;
+      if (!isMessengerEnabled) return;
       try {
         const data = await messengerApi.getConversations(forceSync);
         setConversations(data);
@@ -158,7 +163,7 @@ export function MessengerProvider({ children }: { children: ReactNode }) {
         // Background fetch error ignored
       }
     },
-    [isAuthenticated]
+    [isMessengerEnabled]
   );
 
   const getCachedThread = useCallback((convId: string): CachedThread | undefined => {
@@ -350,19 +355,72 @@ export function MessengerProvider({ children }: { children: ReactNode }) {
     [activeMessages, updateConversationMessages, enqueueSend]
   );
 
-  // Initial load & logout cleanup
+  // Initial load & logout / super_admin cleanup
   useEffect(() => {
-    if (isAuthenticated) {
+    if (isMessengerEnabled) {
       setIsLoading(true);
       refreshConversations().finally(() => setIsLoading(false));
     } else {
       setConversations([]);
       setActiveConversationId(null);
       setActiveMessages([]);
+      setIsDrawerOpen(false);
       threadCacheRef.current.clear();
       sendQueuesRef.current.clear();
+      lastMarkReadAtRef.current.clear();
     }
-  }, [isAuthenticated, refreshConversations]);
+  }, [isMessengerEnabled, refreshConversations]);
+
+  // Apply a monotonic real-time read receipt across conversation list + thread cache
+  const applyReadReceipt = useCallback(
+    (conversationId: string, readerId: string, lastReadAt: string) => {
+      const incomingMs = new Date(lastReadAt).getTime();
+      if (Number.isNaN(incomingMs)) return;
+
+      const advanceUserRead = <T extends { id: string; lastReadAt?: string }>(p: T): T => {
+        if (p.id !== readerId) return p;
+        const prevMs = p.lastReadAt ? new Date(p.lastReadAt).getTime() : 0;
+        if (!Number.isNaN(prevMs) && prevMs >= incomingMs) return p;
+        return { ...p, lastReadAt };
+      };
+
+      const isSelfReader = userRef.current?.id === readerId;
+
+      setConversations((prev) =>
+        prev.map((c) => {
+          if (c.id !== conversationId) return c;
+          const nextParticipants = (c.participants || []).map(advanceUserRead);
+          const nextOtherUser = c.otherUser ? advanceUserRead(c.otherUser) : c.otherUser;
+          return {
+            ...c,
+            unreadCount: isSelfReader ? 0 : c.unreadCount,
+            participants: nextParticipants,
+            otherUser: nextOtherUser,
+          };
+        })
+      );
+
+      const cached = threadCacheRef.current.get(conversationId);
+      if (cached?.conversation) {
+        const nextParticipants = (cached.conversation.participants || []).map(advanceUserRead);
+        const nextOtherUser = cached.conversation.otherUser
+          ? advanceUserRead(cached.conversation.otherUser)
+          : cached.conversation.otherUser;
+        threadCacheRef.current.set(conversationId, {
+          ...cached,
+          conversation: {
+            ...cached.conversation,
+            unreadCount: isSelfReader ? 0 : cached.conversation.unreadCount,
+            participants: nextParticipants,
+            otherUser: nextOtherUser,
+          },
+        });
+      }
+
+      setReadReceiptVersion((v) => v + 1);
+    },
+    []
+  );
 
   // Mark conversation read locally
   const markConversationReadLocally = useCallback((convId: string) => {
@@ -371,9 +429,32 @@ export function MessengerProvider({ children }: { children: ReactNode }) {
     );
   }, []);
 
+  // Explicitly mark conversation read on server and broadcast Seen receipt (throttled per thread)
+  const markConversationRead = useCallback(
+    async (convId: string) => {
+      if (!isMessengerEnabled || !convId) return;
+      markConversationReadLocally(convId);
+
+      const now = Date.now();
+      const lastSent = lastMarkReadAtRef.current.get(convId) || 0;
+      if (now - lastSent < 1200) return;
+      lastMarkReadAtRef.current.set(convId, now);
+
+      try {
+        const receipt = await messengerApi.markAsRead(convId);
+        if (receipt?.userId && receipt?.lastReadAt) {
+          applyReadReceipt(convId, receipt.userId, receipt.lastReadAt);
+        }
+      } catch {
+        // Non-fatal background receipt failure
+      }
+    },
+    [isMessengerEnabled, markConversationReadLocally, applyReadReceipt]
+  );
+
   // Re-sync conversations and active thread when user returns to the tab
   useEffect(() => {
-    if (!isAuthenticated) return;
+    if (!isMessengerEnabled) return;
 
     const handleVisibilityChange = () => {
       if (document.visibilityState !== 'visible') return;
@@ -390,24 +471,47 @@ export function MessengerProvider({ children }: { children: ReactNode }) {
     return () => {
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [isAuthenticated, refreshConversations]);
+  }, [isMessengerEnabled, refreshConversations]);
 
-  // Persistent real-time Server-Sent Events (SSE) listener
+  // Persistent real-time Server-Sent Events (SSE) listener using single-use stream tickets
   useEffect(() => {
-    if (!isAuthenticated || !user) return;
+    if (!isMessengerEnabled || !user) return;
 
     let eventSource: EventSource | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let isSubscribed = true;
     let hasConnectedOnce = false;
+    let retryDelayMs = 2000;
 
-    async function setupStream() {
-      const token = await messengerApi.getStreamToken();
-      if (!token || !isSubscribed) return;
+    const scheduleReconnect = () => {
+      if (!isSubscribed || reconnectTimer) return;
+      const delay = retryDelayMs;
+      retryDelayMs = Math.min(retryDelayMs * 2, 30000);
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        void connectWithFreshTicket();
+      }, delay);
+    };
 
-      const streamUrl = messengerApi.getStreamUrl(token);
-      eventSource = new EventSource(streamUrl);
+    async function connectWithFreshTicket() {
+      if (!isSubscribed) return;
+      const ticket = await messengerApi.getStreamTicket();
+      if (!ticket || !isSubscribed) {
+        scheduleReconnect();
+        return;
+      }
 
-      eventSource.addEventListener('connected', () => {
+      if (eventSource) {
+        eventSource.close();
+        eventSource = null;
+      }
+
+      const streamUrl = messengerApi.getStreamUrlWithTicket(ticket);
+      const es = new EventSource(streamUrl);
+      eventSource = es;
+
+      es.addEventListener('connected', () => {
+        retryDelayMs = 2000;
         if (hasConnectedOnce) {
           refreshConversations();
           if (activeConversationIdRef.current) {
@@ -417,7 +521,7 @@ export function MessengerProvider({ children }: { children: ReactNode }) {
         hasConnectedOnce = true;
       });
 
-      eventSource.addEventListener('new_message', (e) => {
+      es.addEventListener('new_message', (e) => {
         try {
           const payload = JSON.parse(e.data);
           const { conversationId, message } = payload;
@@ -426,19 +530,26 @@ export function MessengerProvider({ children }: { children: ReactNode }) {
           if (message.senderId !== user.id) {
             soundEffects.playMessageReceived();
 
-            toast(message.senderName, {
-              description: message.content || 'Sent an attachment',
-              icon: <MessageSquare className="w-4 h-4 text-blue-500" />,
-              action: {
-                label: 'View',
-                onClick: () => {
-                  setActiveConversationId(conversationId);
-                  if (typeof window !== 'undefined' && window.location.pathname !== '/messages') {
-                    setIsDrawerOpen(true);
-                  }
+            const isActivelyViewing =
+              activeConversationIdRef.current === conversationId &&
+              typeof document !== 'undefined' &&
+              document.visibilityState === 'visible';
+
+            if (!isActivelyViewing) {
+              toast(message.senderName, {
+                description: message.content || 'Sent an attachment',
+                icon: <MessageSquare className="w-4 h-4 text-blue-500" />,
+                action: {
+                  label: 'View',
+                  onClick: () => {
+                    setActiveConversationId(conversationId);
+                    if (typeof window !== 'undefined' && window.location.pathname !== '/messages') {
+                      setIsDrawerOpen(true);
+                    }
+                  },
                 },
-              },
-            });
+              });
+            }
           }
 
           // Merge cleanly into thread cache & active thread, preserving clientKey for optimistic echoes
@@ -487,7 +598,7 @@ export function MessengerProvider({ children }: { children: ReactNode }) {
         }
       });
 
-      eventSource.addEventListener('message_unsend', (e) => {
+      es.addEventListener('message_unsend', (e) => {
         try {
           const { conversationId, messageId } = JSON.parse(e.data);
           updateConversationMessages(conversationId, (prev) =>
@@ -516,30 +627,56 @@ export function MessengerProvider({ children }: { children: ReactNode }) {
         }
       });
 
-      eventSource.onerror = () => {
-        // EventSource automatically retries with backoff; 'connected' handler resyncs on recovery
+      es.addEventListener('conversation_read', (e) => {
+        try {
+          const { conversationId, userId: readerId, lastReadAt } = JSON.parse(e.data);
+          if (conversationId && readerId && lastReadAt) {
+            applyReadReceipt(conversationId, readerId, lastReadAt);
+          }
+        } catch (err) {
+          console.error('[SSE] Failed to parse conversation_read', err);
+        }
+      });
+
+      es.onerror = () => {
+        // Tickets are strictly single-use: close stale EventSource and mint a fresh ticket on backoff
+        es.close();
+        if (eventSource === es) {
+          eventSource = null;
+        }
+        scheduleReconnect();
       };
     }
 
-    setupStream();
+    void connectWithFreshTicket();
 
     return () => {
       isSubscribed = false;
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
       if (eventSource) {
         eventSource.close();
+        eventSource = null;
       }
     };
   }, [
-    isAuthenticated,
+    isMessengerEnabled,
     user,
     refreshConversations,
     updateConversationMessages,
     projectMessageToConversationList,
+    applyReadReceipt,
   ]);
 
   // Start direct message helper
   const startDMWithUser = useCallback(
     async (targetUserId: string): Promise<string | null> => {
+      if (!isMessengerEnabled) {
+        toast.error('Messenger is disabled for Super Admin accounts');
+        return null;
+      }
       try {
         const convId = await messengerApi.startDirectConversation(targetUserId);
         if (convId) {
@@ -561,7 +698,7 @@ export function MessengerProvider({ children }: { children: ReactNode }) {
       }
       return null;
     },
-    [refreshConversations]
+    [isMessengerEnabled, refreshConversations]
   );
 
   return (
@@ -577,6 +714,8 @@ export function MessengerProvider({ children }: { children: ReactNode }) {
         refreshConversations,
         startDMWithUser,
         markConversationReadLocally,
+        markConversationRead,
+        readReceiptVersion,
         activeMessages,
         setActiveMessages,
         syncNonce,

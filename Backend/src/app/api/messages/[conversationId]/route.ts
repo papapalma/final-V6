@@ -24,11 +24,13 @@ export async function GET(
     }
 
     const { conversationId } = await params;
-    const { userId } = auth.user;
+    const { userId, tenantId, role } = auth.user;
 
     const { conversation, messages } = await MessengerService.getConversationWithMessages(
       conversationId,
-      userId
+      userId,
+      tenantId,
+      role
     );
 
     return corsResponse(
@@ -40,8 +42,10 @@ export async function GET(
     );
   } catch (error: any) {
     logger.error('Error fetching conversation messages', { error });
-    const status = error instanceof MessengerError ? error.statusCode : 500;
-    return corsResponse(errorResponse(error.message || 'Failed to fetch messages', status), request);
+    const isMessengerErr = error instanceof MessengerError;
+    const status = isMessengerErr ? error.statusCode : 500;
+    const message = isMessengerErr ? error.message : 'Failed to fetch messages';
+    return corsResponse(errorResponse(message, status), request);
   }
 }
 
@@ -60,7 +64,7 @@ export async function POST(
     }
 
     const { conversationId } = await params;
-    const { userId } = auth.user;
+    const { userId, tenantId, role } = auth.user;
     const body = await request.json();
     const { content, attachment } = body;
 
@@ -71,14 +75,18 @@ export async function POST(
     const message = await MessengerService.sendMessage(
       conversationId,
       userId,
-      content || '',
-      attachment
+      typeof content === 'string' ? content : '',
+      attachment,
+      tenantId,
+      role
     );
 
     return corsResponse(successResponse(message), request);
   } catch (error: any) {
     logger.error('Error sending message', { error });
-    const status = error instanceof MessengerError ? error.statusCode : 500;
-    return corsResponse(errorResponse(error.message || 'Failed to send message', status), request);
+    const isMessengerErr = error instanceof MessengerError;
+    const status = isMessengerErr ? error.statusCode : 500;
+    const message = isMessengerErr ? error.message : 'Failed to send message';
+    return corsResponse(errorResponse(message, status), request);
   }
 }

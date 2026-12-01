@@ -1,6 +1,5 @@
 // PWA Service Worker Registration
 import logger from './logger';
-import { initializePushNotifications } from './pushSubscription';
 
 export interface BeforeInstallPromptEvent extends Event {
   prompt(): Promise<void>;
@@ -408,11 +407,9 @@ export function initializePWA(callbacks?: {
 }) {
   registerServiceWorker();
   setupOnlineOfflineHandlers(callbacks);
-  
-  // Initialize push notifications
-  initializePushNotifications().catch(error => {
-    logger.warn('Push notifications initialization failed', { error });
-  });
+
+  // Push notification permission and backend subscription sync are triggered after
+  // authentication (via AuthContext + user-gesture opt-in prompts), never on cold load.
   
   // Request persistent storage if not already persisted
   isStoragePersisted().then((persisted) => {

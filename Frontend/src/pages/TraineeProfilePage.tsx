@@ -61,7 +61,7 @@ interface Achievement {
 }
 
 export default function TraineeProfilePage() {
-  const { user } = useAuth();
+  const { user, updateUserProfile } = useAuth();
   const { t } = useLanguage();
   const [loading, setLoading] = useState(true);
   const [editing, setEditing] = useState(false);
@@ -85,7 +85,7 @@ export default function TraineeProfilePage() {
     traineeService.clearProfileCache?.();
     loadProfileData();
     loadCertificates();
-  }, [user]);
+  }, [user?.id]);
 
   const loadProfileData = async () => {
     try {
@@ -111,6 +111,11 @@ export default function TraineeProfilePage() {
       };
       setTraineeProfile(profileData);
       setEditForm(profileData);
+      const fullName = [profileData.first_name, profileData.last_name].filter(Boolean).join(' ').trim();
+      updateUserProfile?.({
+        avatar: profileData.photo_path || null,
+        ...(fullName ? { displayName: fullName } : {}),
+      });
     } catch (error: any) {
       logger.error('Failed to load profile data', { error });
       toast.error(error?.message || 'Failed to load profile data');
@@ -235,6 +240,9 @@ export default function TraineeProfilePage() {
       }
       
       await traineeService.updateMyProfile(updateData);
+      if ('photo_path' in updateData) {
+        updateUserProfile?.({ avatar: updateData.photo_path || null });
+      }
       await loadProfileData();
       setEditing(false);
       setSelectedPhoto(null);

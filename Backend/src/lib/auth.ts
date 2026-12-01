@@ -50,15 +50,28 @@ export const hashOpaqueToken = (token: string): string => {
 export const verifyToken = (token: string): JWTPayload | null => {
   try {
     const secret = getJWTSecret();
-    console.log('[verifyToken] Verifying token with secret length:', secret.length, 'secret:', secret);
     const decoded = jwt.verify(token, secret) as JWTPayload;
-    console.log('[verifyToken] Token verified successfully, decoded payload keys:', Object.keys(decoded));
     return decoded;
   } catch (error) {
     console.error('[verifyToken] Token verification failed:', {
       errorMessage: error instanceof Error ? error.message : String(error),
       errorName: error instanceof Error ? error.name : 'unknown',
     });
+    return null;
+  }
+};
+
+/**
+ * Verify JWT signature while allowing expired `exp` claims.
+ * Used strictly by `/api/auth/refresh` to inspect the previous token's
+ * role and active multi-tenant context without trusting unsigned payloads.
+ */
+export const verifyTokenIgnoreExpiration = (token: string): JWTPayload | null => {
+  try {
+    return jwt.verify(token, getJWTSecret(), {
+      ignoreExpiration: true,
+    }) as JWTPayload;
+  } catch {
     return null;
   }
 };

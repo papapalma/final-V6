@@ -12,6 +12,7 @@
 import { EventEmitter } from 'events';
 import { supabaseAdmin } from '@/lib/supabase-admin';
 import { logger } from '@/utils/logger';
+import { sendPushNotificationToRoles } from '@/services/pushService';
 import type {
   AdvisoryStaffReview,
   AdvisoryStaffReviewAction,
@@ -62,6 +63,29 @@ reviewAlertEvents.setMaxListeners(200);
 
 export function emitReviewAlert(tenantId: string, alert: ReviewAlertItem): void {
   reviewAlertEvents.emit('review_alert', { tenantId, alert } satisfies ReviewAlertStreamEvent);
+
+  // Fire-and-forget Web Push so offline/backgrounded staff & admins get alerted immediately
+  if (tenantId) {
+    void sendPushNotificationToRoles(
+      tenantId,
+      ['local_admin', 'staff_training_coordinator'],
+      {
+        title: alert.title,
+        body: alert.description,
+        tag: `review-${alert.id}`,
+        url: alert.href,
+        data: {
+          type: `review_${alert.kind}`,
+          alertId: alert.id,
+        },
+      }
+    ).catch((pushErr) => {
+      logger.warn('[REVIEW_ALERTS] Background staff push notification failed', {
+        alertId: alert.id,
+        error: String(pushErr),
+      });
+    });
+  }
 }
 
 export function emitReviewResolved(event: ReviewResolvedStreamEvent): void {

@@ -1,6 +1,15 @@
 // Service Worker for Bongabong Manpower Development Center (BMDC) PWA
-const CACHE_NAME = 'bmdc-pwa-static-v5';
-const DATA_CACHE_NAME = 'bmdc-pwa-data-v5';
+const CACHE_NAME = 'bmdc-pwa-static-v6';
+const DATA_CACHE_NAME = 'bmdc-pwa-data-v6';
+
+// Sensitive or live endpoints that must NEVER be cached in DATA_CACHE_NAME
+const NON_CACHEABLE_API_PREFIXES = [
+  '/api/auth/',
+  '/api/messages',
+  '/api/notifications',
+  '/api/push-subscriptions',
+  '/api/csrf',
+];
 
 const STATIC_ASSETS = [
   '/',
@@ -94,6 +103,21 @@ self.addEventListener('fetch', (event) => {
 
   // Handle API requests
   if (url.pathname.startsWith('/api/')) {
+    const isSensitiveApi = NON_CACHEABLE_API_PREFIXES.some((prefix) =>
+      url.pathname.startsWith(prefix)
+    );
+    if (isSensitiveApi) {
+      event.respondWith(
+        fetch(request).catch(() =>
+          new Response(JSON.stringify({ offline: true, error: 'Network unavailable' }), {
+            headers: { 'Content-Type': 'application/json' },
+            status: 503
+          })
+        )
+      );
+      return;
+    }
+
     event.respondWith(
       fetch(request)
         .then((response) => {
@@ -212,16 +236,26 @@ self.addEventListener('push', (event) => {
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
   const targetUrl = event.notification.data?.url || '/';
-  const resolvedUrl = new URL(targetUrl, self.location.origin).href;
+  const resolved = new URL(targetUrl, self.location.origin);
+  const resolvedUrl = resolved.href;
+  const relativeTarget = `${resolved.pathname}${resolved.search}${resolved.hash}`;
 
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async (clientList) => {
       for (const client of clientList) {
         if (client.url.startsWith(self.location.origin) && 'focus' in client) {
-          if (client.url !== resolvedUrl && 'navigate' in client) {
-            await client.navigate(resolvedUrl).catch(() => {});
+          await client.focus();
+          if (client.url !== resolvedUrl) {
+            // Post SPA navigation message first, then fall back to client.navigate
+            try {
+              client.postMessage({ type: 'NOTIFICATION_NAVIGATE', url: relativeTarget });
+            } catch {
+              if ('navigate' in client) {
+                await client.navigate(resolvedUrl).catch(() => {});
+              }
+            }
           }
-          return client.focus();
+          return client;
         }
       }
       if (self.clients.openWindow) {
@@ -244,12 +278,16 @@ self.addEventListener('sync', (event) => {
   }
 });
 
-// Message Event (for SKIP_WAITING and CACHE_URLS)
+// Message Event (SKIP_WAITING, CACHE_URLS, CLEAR_USER_CACHE)
 self.addEventListener('message', (event) => {
   if (!event.data) return;
 
   if (event.data.type === 'SKIP_WAITING') {
     self.skipWaiting();
+  }
+
+  if (event.data.type === 'CLEAR_USER_CACHE') {
+    event.waitUntil(caches.delete(DATA_CACHE_NAME));
   }
 
   if (event.data.type === 'CACHE_URLS' && Array.isArray(event.data.urls)) {

@@ -5,6 +5,7 @@ import { requireAuth } from '@/middleware/auth';
 import { supabaseAdmin } from '@/lib/supabase-admin';
 import { logger } from '@/utils/logger';
 import { errorResponse, successResponse } from '@/utils/responses';
+import { sendPushNotificationToTenant } from '@/services/pushService';
 
 export function OPTIONS(request: NextRequest) {
   return handleOptionsRequest(request);
@@ -95,6 +96,30 @@ export async function POST(request: NextRequest) {
     if (error) {
       logger.error('Failed to create announcement', { error });
       return corsResponse(errorResponse('Failed to create announcement: ' + error.message, 500), request);
+    }
+
+    if (data && validated.is_published && data.tenant_id) {
+      void sendPushNotificationToTenant(
+        data.tenant_id,
+        {
+          title: 'New Announcement',
+          body: data.title,
+          tag: `announcement-${data.id}`,
+          url: '/',
+          data: {
+            type: 'announcement',
+            announcementId: data.id,
+          },
+        },
+        {
+          excludeUserIds: authResult.user.userId ? [authResult.user.userId] : [],
+        }
+      ).catch((pushErr) => {
+        logger.warn('Background announcement push failed', {
+          announcementId: data.id,
+          error: String(pushErr),
+        });
+      });
     }
 
     return corsResponse(successResponse(data, 'Announcement created successfully', 201), request);

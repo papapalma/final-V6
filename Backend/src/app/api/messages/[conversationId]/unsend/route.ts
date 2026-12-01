@@ -24,19 +24,27 @@ export async function POST(
     }
 
     const { conversationId } = await params;
-    const { userId } = auth.user;
+    const { userId, tenantId, role } = auth.user;
     const body = await request.json();
     const { messageId } = body;
 
-    if (!messageId) {
+    if (!messageId || typeof messageId !== 'string') {
       return corsResponse(errorResponse('messageId is required', 400), request);
     }
 
-    const result = await MessengerService.unsendMessage(conversationId, messageId, userId);
+    const result = await MessengerService.unsendMessage(
+      conversationId,
+      messageId,
+      userId,
+      tenantId,
+      role
+    );
     return corsResponse(successResponse(result), request);
   } catch (error: any) {
     logger.error('Error unsending message', { error });
-    const status = error instanceof MessengerError ? error.statusCode : 400;
-    return corsResponse(errorResponse(error.message || 'Failed to unsend message', status), request);
+    const isMessengerErr = error instanceof MessengerError;
+    const status = isMessengerErr ? error.statusCode : 500;
+    const message = isMessengerErr ? error.message : 'Failed to unsend message';
+    return corsResponse(errorResponse(message, status), request);
   }
 }

@@ -32,6 +32,7 @@ import { checkRateLimit, getRateLimitKey, isAuthRateLimitDisabled } from '@/util
 import { authRecoveryService } from '@/services/authRecoveryService';
 import { generateCsrfToken } from '@/lib/security/csrf';
 import { isMissingDeletedAtColumnError } from '@/lib/userSoftDelete';
+import { resolveUserIdentity } from '@/lib/userIdentity';
 import {
   getUserTenants,
   issueTenantSelectionToken,
@@ -330,6 +331,11 @@ async function buildLoginResponse(
     tenantId === 'platform' ? undefined : tenantId
   );
 
+  const identity = await resolveUserIdentity(
+    { id: user.id, email: user.email, role: user.role },
+    tenantId === 'platform' ? undefined : tenantId
+  );
+
   const response = NextResponse.json({
     success: true,
     data: {
@@ -341,6 +347,8 @@ async function buildLoginResponse(
         username: user.username,
         role: user.role,
         preferred_language: user.preferred_language === 'fil' ? 'fil' : 'en',
+        ...(identity.displayName ? { displayName: identity.displayName } : {}),
+        ...(identity.avatar ? { avatar: identity.avatar } : {}),
         tenantId,
         ...(tenantName ? { tenantName } : {}),
       },

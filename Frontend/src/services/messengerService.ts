@@ -14,6 +14,8 @@ export interface UserSummary {
   email: string;
   role: string;
   avatar?: string;
+  joinedAt?: string;
+  lastReadAt?: string;
 }
 
 export interface Message {
@@ -59,16 +61,27 @@ export interface Conversation {
 }
 
 const TENANT_UPLOAD_RE = /^\/uploads\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/.+)$/i;
+const PRIVATE_ATTACHMENT_RE = /^\/api(\/messages\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/attachments\/.+)$/i;
 
 /**
- * Convert a stored messenger attachment path (e.g. /uploads/{tenantId}/messenger/file.jpg)
- * into an API-relative path (/files/{tenantId}/messenger/file.jpg) so apiClient attaches
- * the Authorization Bearer header.
+ * Convert a stored messenger attachment path into an API-relative path so apiClient
+ * attaches the Authorization Bearer header:
+ * - Private: /api/messages/{convId}/attachments/{file} -> /messages/{convId}/attachments/{file}
+ * - Legacy:  /uploads/{tenantId}/messenger/{file}      -> /files/{tenantId}/messenger/{file}
  */
 export function resolveAttachmentApiPath(attachmentUrl: string | null | undefined): string | null {
   if (!attachmentUrl) return null;
   const normalized = attachmentUrl.replace(/\\/g, '/').trim();
   if (!normalized) return null;
+
+  const privateMatch = normalized.match(PRIVATE_ATTACHMENT_RE);
+  if (privateMatch) {
+    return privateMatch[1];
+  }
+
+  if (normalized.startsWith('/messages/')) {
+    return normalized;
+  }
 
   const tenantMatch = normalized.match(TENANT_UPLOAD_RE);
   if (tenantMatch) {
@@ -203,14 +216,50 @@ export const messengerApi = {
   },
 
   /**
-   * Build authenticated SSE stream URL
+   * Explicitly mark a conversation read (persists last_read_at and broadcasts real-time Seen receipt).
    */
-  getStreamUrl(token: string): string {
-    return `${API_BASE_URL}/messages/stream?token=${encodeURIComponent(token)}`;
+  async markAsRead(
+    conversationId: string
+  ): Promise<{ conversationId: string; userId: string; lastReadAt: string } | null> {
+    const response = await api.post<{
+      conversationId: string;
+      userId: string;
+      lastReadAt: string;
+    }>(`/messages/${conversationId}/read`, {});
+    return response?.data ?? null;
   },
 
   /**
-   * Get raw token for SSE EventSource stream connection
+   * Request a short-lived single-use SSE stream ticket (keeps JWTs out of URLs/logs).
+   */
+  async getStreamTicket(): Promise<string | null> {
+    try {
+      const response = await api.post<{ ticket: string; expiresInMs?: number }>(
+        '/messages/stream/ticket',
+        {}
+      );
+      return response?.data?.ticket ?? null;
+    } catch {
+      return null;
+    }
+  },
+
+  /**
+   * Build authenticated SSE stream URL using a single-use ticket.
+   */
+  getStreamUrlWithTicket(ticket: string): string {
+    return `${API_BASE_URL}/messages/stream?ticket=${encodeURIComponent(ticket)}`;
+  },
+
+  /**
+   * @deprecated Prefer getStreamTicket() + getStreamUrlWithTicket() so JWTs never appear in URLs.
+   */
+  getStreamUrl(token: string): string {
+    return `${API_BASE_URL}/messages/stream?ticket=${encodeURIComponent(token)}`;
+  },
+
+  /**
+   * Get raw token (kept for legacy callers/tests)
    */
   async getStreamToken(): Promise<string | null> {
     return await getEncryptedToken('bmdc-auth-token');

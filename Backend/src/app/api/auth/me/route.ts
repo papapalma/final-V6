@@ -5,6 +5,7 @@ import { successResponse } from '@/utils/responses';
 import { withErrorHandler } from '@/middleware/errorHandler';
 import { handleOptionsRequest } from '@/middleware/cors';
 import { supabaseAdmin } from '@/lib/supabase-admin';
+import { resolveUserIdentity } from '@/lib/userIdentity';
 import { logger } from '@/utils/logger';
 
 const updatePreferencesSchema = z.object({
@@ -58,6 +59,10 @@ export const GET = withErrorHandler(async (request: NextRequest) => {
   }
 
   const preferredLanguage = user.preferred_language === 'fil' ? 'fil' : 'en';
+  const identity = await resolveUserIdentity(
+    { id: user.id, email: user.email, role: user.role },
+    authResult.user.tenantId
+  );
 
   return successResponse({
     id: user.id,
@@ -65,6 +70,8 @@ export const GET = withErrorHandler(async (request: NextRequest) => {
     email: user.email,
     role: user.role,
     preferred_language: preferredLanguage,
+    ...(identity.displayName ? { displayName: identity.displayName } : {}),
+    ...(identity.avatar ? { avatar: identity.avatar } : {}),
     created_at: user.created_at,
     updated_at: user.updated_at,
   });

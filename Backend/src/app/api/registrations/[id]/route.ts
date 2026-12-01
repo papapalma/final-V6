@@ -8,6 +8,8 @@ import { withErrorHandler } from '@/middleware/errorHandler';
 import { activityLogService } from '@/services/activityLogService';
 import { resolveTraineeOcrAlerts } from '@/services/reviewAlertService';
 import { handleOptionsRequest } from '@/middleware/cors';
+import { logger } from '@/utils/logger';
+import { sendPushNotificationToTargets } from '@/services/pushService';
 
 // OPTIONS /api/registrations/[id]
 
@@ -64,12 +66,41 @@ const resolvedParams = await params;
       { registration_id: resolvedParams.id }
     );
 
+    const approvedUserId =
+      (result as any).user?.id ||
+      (result.trainee as any)?.user_id ||
+      (existing as any).user_id;
+    void sendPushNotificationToTargets(
+      context.tenantId,
+      {
+        userIds: approvedUserId ? [approvedUserId] : [],
+        traineeIds: result.trainee?.id ? [result.trainee.id] : [],
+      },
+      {
+        title: 'Registration Approved',
+        body: 'Your training registration has been approved. Open BMDC to view your schedule.',
+        tag: `registration-decision-${resolvedParams.id}`,
+        url: '/trainee/applications',
+        data: {
+          type: 'registration_approved',
+          registrationId: resolvedParams.id,
+        },
+      }
+    ).catch((pushErr) => {
+      logger.warn('[Registration] Background approval push failed', {
+        registrationId: resolvedParams.id,
+        error: String(pushErr),
+      });
+    });
+
     const message = 'Registration approved. Trainee account processed successfully.';
 
     return successResponse(result, message); } else { await registrationService.rejectRegistration(resolvedParams.id, authResult.user.userId, rejection_reason);
 
     const rejectedTraineeId =
       (existing as any).trainee_id || (existing as any).trainee?.id || resolvedParams.id;
+    const rejectedUserId =
+      (existing as any).user_id || (existing as any).trainee?.user_id;
     await resolveTraineeOcrAlerts({
       tenantId: context.tenantId,
       traineeId: rejectedTraineeId,
@@ -84,5 +115,30 @@ const resolvedParams = await params;
       resolvedParams.id,
       { rejection_reason }
     );
+
+    void sendPushNotificationToTargets(
+      context.tenantId,
+      {
+        userIds: rejectedUserId ? [rejectedUserId] : [],
+        traineeIds: rejectedTraineeId ? [rejectedTraineeId] : [],
+      },
+      {
+        title: 'Registration Update',
+        body: rejection_reason
+          ? `Your registration was not approved: ${rejection_reason}`
+          : 'Your registration status has been updated. Tap to view details.',
+        tag: `registration-decision-${resolvedParams.id}`,
+        url: '/trainee/applications',
+        data: {
+          type: 'registration_rejected',
+          registrationId: resolvedParams.id,
+        },
+      }
+    ).catch((pushErr) => {
+      logger.warn('[Registration] Background rejection push failed', {
+        registrationId: resolvedParams.id,
+        error: String(pushErr),
+      });
+    });
 
     return successResponse(null, 'Registration rejected.'); } });

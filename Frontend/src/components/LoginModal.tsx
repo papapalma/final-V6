@@ -14,6 +14,7 @@ import { BrandLogo } from './BrandLogo';
 import { verificationService } from '../services/verificationService';
 import { OTPInput } from './auth/OTPInput';
 import { OTPVerificationStep } from './auth/OTPVerificationStep';
+import { getRememberMePreference } from '../utils/authStorage';
 
 interface LoginModalProps {
   open: boolean;
@@ -49,6 +50,7 @@ export default function LoginModal({
   // ── Credentials step ─────────────────────────────────────────────────────
   const [email, setEmail]               = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [rememberMe, setRememberMe]     = useState<boolean>(() => getRememberMePreference());
   const [loading, setLoading]           = useState(false);
   const [loginError, setLoginError]     = useState<string | null>(null);
   // Uncontrolled ref-backed login password input prevents mobile IME caret-to-0 resets inside Radix Portals
@@ -257,7 +259,7 @@ export default function LoginModal({
     setLoading(true);
 
     try {
-      const result = await login(email.trim(), submittedPassword);
+      const result = await login(email.trim(), submittedPassword, rememberMe);
 
       if (result === false) {
         const errorMessage = getLastLoginError?.() || 'Invalid email or password';
@@ -304,7 +306,7 @@ export default function LoginModal({
     setSelectingTenant(true);
 
     try {
-      const ok = await selectTenant(pendingSelection.selectionToken, selectedTenantId);
+      const ok = await selectTenant(pendingSelection.selectionToken, selectedTenantId, rememberMe);
       if (ok) {
         // Tenant selected successfully - complete login (no 2FA required)
         onOpenChange(false);
@@ -1033,6 +1035,28 @@ export default function LoginModal({
                       >
                         {showPassword ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
                       </button>
+                    </div>
+                  </div>
+
+                  <div className="flex items-start gap-2.5 pt-1">
+                    <input
+                      id="login-remember-me"
+                      name="rememberMe"
+                      type="checkbox"
+                      checked={rememberMe}
+                      onChange={(e) => setRememberMe(e.target.checked)}
+                      className="mt-0.5 size-4 rounded border-input accent-primary focus:ring-2 focus:ring-primary/30 cursor-pointer"
+                    />
+                    <div className="space-y-0.5">
+                      <Label
+                        htmlFor="login-remember-me"
+                        className="text-sm font-medium leading-none cursor-pointer"
+                      >
+                        Keep me signed in on this device
+                      </Label>
+                      <p className="text-xs text-muted-foreground leading-relaxed">
+                        Retains your session when launching the installed app. Uncheck on shared computers.
+                      </p>
                     </div>
                   </div>
                 </div>

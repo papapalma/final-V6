@@ -4,6 +4,8 @@ import { handleOptionsRequest, corsResponse } from '@/middleware/cors';
 import { requireAuth } from '@/middleware/auth';
 import { supabaseAdmin } from '@/lib/supabase-admin';
 import { errorResponse, successResponse } from '@/utils/responses';
+import { logger } from '@/utils/logger';
+import { sendPushNotificationToTenant } from '@/services/pushService';
 
 export function OPTIONS(request: NextRequest) {
   return handleOptionsRequest(request);
@@ -54,6 +56,12 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
     const body = await request.json();
     const validated = AnnouncementUpdateSchema.parse(body);
 
+    const { data: existingAnnouncement } = await supabaseAdmin
+      .from('announcements')
+      .select('is_published, tenant_id')
+      .eq('id', id)
+      .maybeSingle();
+
     const updateData: any = {
       ...validated,
       updated_at: new Date().toISOString(),
@@ -72,6 +80,35 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
 
     if (error) {
       return corsResponse(errorResponse('Failed to update announcement: ' + error.message, 500), request);
+    }
+
+    if (
+      data &&
+      !existingAnnouncement?.is_published &&
+      data.is_published &&
+      data.tenant_id
+    ) {
+      void sendPushNotificationToTenant(
+        data.tenant_id,
+        {
+          title: 'New Announcement',
+          body: data.title,
+          tag: `announcement-${data.id}`,
+          url: '/',
+          data: {
+            type: 'announcement',
+            announcementId: data.id,
+          },
+        },
+        {
+          excludeUserIds: authResult.user.userId ? [authResult.user.userId] : [],
+        }
+      ).catch((pushErr) => {
+        logger.warn('Background announcement publish push failed', {
+          announcementId: data.id,
+          error: String(pushErr),
+        });
+      });
     }
 
     return corsResponse(successResponse(data, 'Announcement updated successfully'), request);
