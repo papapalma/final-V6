@@ -80,7 +80,7 @@ export function registerServiceWorker() {
 
   const doRegister = () => {
     navigator.serviceWorker
-      .register('/sw.js')
+      .register('/sw.js', { updateViaCache: 'none' })
       .then(registration => {
         logger.debug('Service worker registered', { scope: registration.scope });
         

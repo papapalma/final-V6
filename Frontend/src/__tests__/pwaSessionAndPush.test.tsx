@@ -269,4 +269,54 @@ describe('PWA session retention, push lifecycle & notification opt-in', () => {
 
     expect(await screen.findByText('Trainee Home')).toBeInTheDocument();
   });
+
+  it('re-syncs push subscriptions when the service worker reports PUSH_SUBSCRIPTION_CHANGED', async () => {
+    (window as any).Notification = { permission: 'granted' };
+    setRememberMePreference(true);
+    setStoredUser({
+      id: 'trainee-rotate',
+      name: 'Juan',
+      email: 'juan@bmdc.ph',
+      role: 'trainee',
+      tenantId: 'tenant-1',
+    });
+    vi.mocked(authService.getCurrentUser).mockResolvedValue({
+      id: 'trainee-rotate',
+      username: 'Juan',
+      email: 'juan@bmdc.ph',
+      role: 'trainee',
+    });
+
+    const swListeners = new Set<(event: MessageEvent) => void>();
+    const originalSw = (navigator as any).serviceWorker;
+    Object.defineProperty(navigator, 'serviceWorker', {
+      configurable: true,
+      value: {
+        addEventListener: (_type: string, cb: (event: MessageEvent) => void) => swListeners.add(cb),
+        removeEventListener: (_type: string, cb: (event: MessageEvent) => void) => swListeners.delete(cb),
+      },
+    });
+
+    try {
+      const wrapper = ({ children }: { children: ReactNode }) => (
+        <AuthProvider>{children}</AuthProvider>
+      );
+      renderHook(() => useAuth(), { wrapper });
+
+      await waitFor(() => expect(syncPushSubscriptions).toHaveBeenCalledTimes(1));
+
+      act(() => {
+        swListeners.forEach((cb) =>
+          cb({ data: { type: 'PUSH_SUBSCRIPTION_CHANGED' } } as MessageEvent)
+        );
+      });
+
+      await waitFor(() => expect(syncPushSubscriptions).toHaveBeenCalledTimes(2));
+    } finally {
+      Object.defineProperty(navigator, 'serviceWorker', {
+        configurable: true,
+        value: originalSw,
+      });
+    }
+  });
 });

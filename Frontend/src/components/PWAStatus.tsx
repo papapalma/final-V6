@@ -31,9 +31,12 @@ import {
   getInstallInstructions,
 } from '../utils/pwa';
 import {
+  getPushDiagnostics,
   getPushSubscriptionState,
   isPushNotificationSupported,
+  PushDiagnostics,
   requestNotificationPermission,
+  sendTestPushNotification,
   subscribeToPushNotifications,
   unsubscribeFromPushNotifications,
 } from '../utils/pushSubscription';
@@ -48,6 +51,9 @@ export default function PWAStatus() {
   );
   const [isPushSubscribed, setIsPushSubscribed] = useState(false);
   const [togglingPush, setTogglingPush] = useState(false);
+  const [sendingTestPush, setSendingTestPush] = useState(false);
+  const [resyncingPush, setResyncingPush] = useState(false);
+  const [pushDiagnostics, setPushDiagnostics] = useState<PushDiagnostics | null>(null);
   const [storageEstimate, setStorageEstimate] = useState<{ usage: number; quota: number } | null>(null);
   const [serviceWorkerStatus, setServiceWorkerStatus] = useState<'active' | 'installing' | 'waiting' | 'none'>('none');
 
@@ -89,11 +95,17 @@ export default function PWAStatus() {
       });
     }
 
-    // Check actual browser push subscription state
-    void getPushSubscriptionState().then((state) => {
+    // Check actual browser + server push diagnostics
+    const refreshPushInfo = async () => {
+      const [state, diag] = await Promise.all([
+        getPushSubscriptionState(),
+        getPushDiagnostics(),
+      ]);
       setNotificationPermission(state.permission);
       setIsPushSubscribed(state.subscribed);
-    });
+      setPushDiagnostics(diag);
+    };
+    void refreshPushInfo();
 
     // Online/offline listeners
     const handleOnline = () => setIsOnline(true);
@@ -151,6 +163,8 @@ export default function PWAStatus() {
       const subId = await subscribeToPushNotifications();
       const active = Boolean(subId);
       setIsPushSubscribed(active);
+      const diag = await getPushDiagnostics();
+      setPushDiagnostics(diag);
       if (active) {
         toast.success('Push notifications enabled for this device!');
       } else {
@@ -158,6 +172,47 @@ export default function PWAStatus() {
       }
     } finally {
       setTogglingPush(false);
+    }
+  };
+
+  const handleResyncPush = async () => {
+    if (resyncingPush) return;
+    setResyncingPush(true);
+    try {
+      const subId = await subscribeToPushNotifications();
+      const diag = await getPushDiagnostics();
+      setPushDiagnostics(diag);
+      setIsPushSubscribed(diag.browserSubscribed);
+      if (subId) {
+        toast.success('Device push subscription synced with server');
+      } else {
+        toast.error('Could not register device. Verify Service Worker is active and online.');
+      }
+    } finally {
+      setResyncingPush(false);
+    }
+  };
+
+  const handleSendTestPush = async () => {
+    if (sendingTestPush) return;
+    setSendingTestPush(true);
+    try {
+      const result = await sendTestPushNotification();
+      const diag = await getPushDiagnostics();
+      setPushDiagnostics(diag);
+      if (result.sent > 0) {
+        toast.success(`Test notification sent to ${result.sent} device(s)`);
+      } else if (!result.vapidConfigured) {
+        toast.error('Server VAPID keys are not configured');
+      } else if (result.activeSubscriptions === 0) {
+        toast.warning('This device is not registered yet — tap Re-sync Device first');
+      } else {
+        toast.error(result.errors?.[0] || 'Push delivery failed');
+      }
+    } catch (error: any) {
+      toast.error(error?.message || 'Failed to send test notification');
+    } finally {
+      setSendingTestPush(false);
     }
   };
 
@@ -418,6 +473,56 @@ export default function PWAStatus() {
                 <CheckCircle2 className="size-3" />
                 Push notifications active on this device
               </p>
+            </div>
+          )}
+
+          {pushDiagnostics && (
+            <div className="rounded-lg border border-border bg-muted/40 p-3 space-y-2 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="text-muted-foreground">Permission</span>
+                <span className="font-medium capitalize">{pushDiagnostics.permission}</span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-muted-foreground">Service Worker</span>
+                <span className="font-medium">
+                  {pushDiagnostics.swActive ? 'Active' : 'Inactive'}
+                </span>
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-muted-foreground">This Device Registered</span>
+                <span className="font-medium">
+                  {pushDiagnostics.currentEndpointRegistered
+                    ? `Yes (${pushDiagnostics.serverSubscriptionCount} total)`
+                    : `No (${pushDiagnostics.serverSubscriptionCount} on server)`}
+                </span>
+              </div>
+            </div>
+          )}
+
+          {notificationPermission === 'granted' && (
+            <div className="flex flex-wrap gap-2 pt-1">
+              <Button
+                type="button"
+                size="sm"
+                variant="default"
+                onClick={handleSendTestPush}
+                disabled={sendingTestPush || !isOnline}
+                className="py-2 px-3.5 text-xs"
+              >
+                <Bell className="mr-1.5 size-3.5" />
+                {sendingTestPush ? 'Sending...' : 'Send Test Notification'}
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={handleResyncPush}
+                disabled={resyncingPush || !isOnline}
+                className="py-2 px-3.5 text-xs"
+              >
+                <RefreshCw className={`mr-1.5 size-3.5 ${resyncingPush ? 'animate-spin' : ''}`} />
+                {resyncingPush ? 'Syncing...' : 'Re-sync Device'}
+              </Button>
             </div>
           )}
         </CardContent>

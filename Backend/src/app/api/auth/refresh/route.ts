@@ -54,7 +54,7 @@ export const POST = withErrorHandler(async (request: NextRequest) => {
 
   let { data: user, error } = await supabaseAdmin
     .from('users')
-    .select('id, email, username, role, tenant_id, preferred_language, deleted_at')
+    .select('id, email, username, role, preferred_language, deleted_at')
     .eq('id', rotated.userId)
     .single();
 
@@ -67,8 +67,8 @@ export const POST = withErrorHandler(async (request: NextRequest) => {
   ) {
     const missingDeletedAt = isMissingDeletedAtColumnError(error);
     const fallbackSelect = missingDeletedAt
-      ? 'id, email, username, role, tenant_id'
-      : 'id, email, username, role, tenant_id, deleted_at';
+      ? 'id, email, username, role'
+      : 'id, email, username, role, deleted_at';
     const fallback = await supabaseAdmin
       .from('users')
       .select(fallbackSelect)
@@ -121,7 +121,7 @@ export const POST = withErrorHandler(async (request: NextRequest) => {
           status: 'failure',
         },
         request,
-        user.tenant_id
+        trustedPriorToken.tenantId === 'platform' ? undefined : trustedPriorToken.tenantId
       );
     } catch (logError) {
       logger.error('Failed to log role mismatch attempt', { error: String(logError), userId: user.id });
@@ -130,40 +130,66 @@ export const POST = withErrorHandler(async (request: NextRequest) => {
     return unauthorizedResponse('Token refresh failed: role changed');
   }
 
-  // Resolve tenantId: preserve selected multi-tenant org if still an active member
-  let resolvedTenantId: string = user.role === 'super_admin' ? 'platform' : user.tenant_id;
+  // Resolve tenantId from users_tenants (canonical schema — users has no tenant_id column).
+  // Preserves the previously selected multi-tenant org when still active, else falls back to primary.
+  let resolvedTenantId = 'platform';
   let tenantName: string | undefined;
 
   if (user.role !== 'super_admin') {
-    const priorTenantId = trustedPriorToken?.tenantId;
-    if (priorTenantId && priorTenantId !== 'platform' && priorTenantId !== user.tenant_id) {
-      const { data: membership } = await supabaseAdmin
-        .from('users_tenants')
-        .select('tenant_id')
-        .eq('user_id', user.id)
-        .eq('tenant_id', priorTenantId)
-        .maybeSingle();
+    const { data: memberships, error: membershipErr } = await supabaseAdmin
+      .from('users_tenants')
+      .select('tenant_id, is_primary, tenants(id, name, status)')
+      .eq('user_id', user.id);
 
-      if (membership?.tenant_id) {
-        const { data: priorTenant } = await supabaseAdmin
-          .from('tenants')
-          .select('id, name, status')
-          .eq('id', priorTenantId)
-          .maybeSingle();
-
-        if (priorTenant && priorTenant.status === 'active') {
-          resolvedTenantId = priorTenant.id;
-          tenantName = priorTenant.name;
-        }
-      }
+    if (membershipErr) {
+      logger.error('Failed to resolve tenant memberships during token refresh', {
+        error: membershipErr,
+        userId: user.id,
+      });
+      return unauthorizedResponse('Unable to verify organization membership');
     }
 
-    if (!tenantName && resolvedTenantId && resolvedTenantId !== 'platform') {
+    const normalizedMemberships = (memberships || []).map((row: any) => {
+      const joined = Array.isArray(row.tenants) ? row.tenants[0] : row.tenants;
+      return {
+        tenantId: row.tenant_id as string,
+        isPrimary: Boolean(row.is_primary),
+        name: joined?.name as string | undefined,
+        status: joined?.status as string | undefined,
+      };
+    });
+
+    const activeMemberships = normalizedMemberships.filter(
+      (m) => m.tenantId && (!m.status || m.status === 'active')
+    );
+
+    const priorTenantId = trustedPriorToken?.tenantId;
+    const matchedPrior =
+      priorTenantId && priorTenantId !== 'platform'
+        ? activeMemberships.find((m) => m.tenantId.toLowerCase() === priorTenantId.toLowerCase())
+        : undefined;
+
+    const chosen =
+      matchedPrior ||
+      activeMemberships.find((m) => m.isPrimary) ||
+      activeMemberships[0];
+
+    if (!chosen) {
+      return unauthorizedResponse('No active organization assigned to this account');
+    }
+
+    resolvedTenantId = chosen.tenantId;
+    tenantName = chosen.name;
+
+    if (!tenantName) {
       const { data: activeTenant } = await supabaseAdmin
         .from('tenants')
-        .select('name')
+        .select('name, status')
         .eq('id', resolvedTenantId)
         .maybeSingle();
+      if (activeTenant?.status && activeTenant.status !== 'active') {
+        return unauthorizedResponse('Organization is no longer active');
+      }
       tenantName = activeTenant?.name;
     }
   }

@@ -15,8 +15,15 @@
  */
 
 import webpush from 'web-push';
+import { after } from 'next/server';
 import { supabaseAdmin } from '@/lib/supabase-admin';
 import { logger } from '@/utils/logger';
+
+// High-urgency FCM/WNS wake-up delivery so closed/Doze-mode PWAs receive alerts immediately
+const DEFAULT_PUSH_OPTIONS: webpush.RequestOptions = {
+  TTL: 86400,
+  urgency: 'high',
+};
 
 // ============================================================================
 // Types
@@ -194,7 +201,8 @@ async function deliverToSubscriptionRow(
   try {
     await webpush.sendNotification(
       { endpoint: parsed.endpoint, keys: parsed.keys },
-      notificationPayload
+      notificationPayload,
+      DEFAULT_PUSH_OPTIONS
     );
 
     const nowIso = new Date().toISOString();
@@ -265,6 +273,36 @@ async function deliverToSubscriptionRow(
       error: error?.message || 'Failed to send push notification',
     };
   }
+}
+
+/**
+ * Schedule a push delivery task so it survives HTTP response flush on both
+ * serverless and Hostinger/Node runtimes without delaying the caller's response.
+ */
+export function scheduleBackgroundPush(
+  task: () => Promise<unknown>,
+  logMeta?: Record<string, unknown>
+): void {
+  const run = () =>
+    Promise.resolve()
+      .then(task)
+      .catch((pushErr) => {
+        logger.warn('[PUSH] Background push delivery failed', {
+          ...logMeta,
+          error: String(pushErr),
+        });
+      });
+
+  try {
+    if (typeof after === 'function') {
+      after(run);
+      return;
+    }
+  } catch {
+    // Outside a Next.js request scope (e.g., unit tests or background timers)
+  }
+
+  void run();
 }
 
 /**
@@ -441,43 +479,25 @@ export async function sendPushNotificationToRoles(
     const excluded = new Set((options?.excludeUserIds || []).filter(Boolean));
     const userIdSet = new Set<string>();
 
-    const [tenantUsersRes, directUsersRes] = await Promise.all([
-      supabaseAdmin
-        .from('users_tenants')
-        .select('user_id, user:users!inner(id, role)')
-        .eq('tenant_id', tenantId),
-      supabaseAdmin
-        .from('users')
-        .select('id, role')
-        .eq('tenant_id', tenantId),
-    ]);
+    const { data: tenantUsers, error: fetchError } = await supabaseAdmin
+      .from('users_tenants')
+      .select('user_id, user:users!inner(id, role)')
+      .eq('tenant_id', tenantId);
 
-    if (tenantUsersRes.error) {
+    if (fetchError) {
       logger.error('[PUSH] Error fetching tenant role memberships', {
-        error: tenantUsersRes.error,
+        error: fetchError,
         tenantId,
       });
-    } else {
-      for (const row of (tenantUsersRes.data || []) as any[]) {
-        const joinedUser = Array.isArray(row.user) ? row.user[0] : row.user;
-        const uid = row.user_id || joinedUser?.id;
-        const role = joinedUser?.role;
-        if (uid && role && roleSet.has(role) && !excluded.has(uid)) {
-          userIdSet.add(uid);
-        }
-      }
+      return { sent: 0, failed: 0, removed: 0, results: [] };
     }
 
-    if (directUsersRes.error) {
-      logger.error('[PUSH] Error fetching direct tenant users by role', {
-        error: directUsersRes.error,
-        tenantId,
-      });
-    } else {
-      for (const row of (directUsersRes.data || []) as any[]) {
-        if (row?.id && row.role && roleSet.has(row.role) && !excluded.has(row.id)) {
-          userIdSet.add(row.id);
-        }
+    for (const row of (tenantUsers || []) as any[]) {
+      const joinedUser = Array.isArray(row.user) ? row.user[0] : row.user;
+      const uid = row.user_id || joinedUser?.id;
+      const role = joinedUser?.role;
+      if (uid && role && roleSet.has(role) && !excluded.has(uid)) {
+        userIdSet.add(uid);
       }
     }
 

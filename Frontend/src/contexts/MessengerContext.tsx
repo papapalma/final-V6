@@ -147,6 +147,7 @@ export function MessengerProvider({ children }: { children: ReactNode }) {
   const optimisticSeqRef = useRef<number>(0);
   const lastVisibilitySyncRef = useRef<number>(0);
   const lastMarkReadAtRef = useRef<Map<string, number>>(new Map());
+  const isSseConnectedRef = useRef<boolean>(false);
 
   // Compute total unread count across all conversations
   const totalUnreadCount = useMemo(() => {
@@ -511,6 +512,7 @@ export function MessengerProvider({ children }: { children: ReactNode }) {
       eventSource = es;
 
       es.addEventListener('connected', () => {
+        isSseConnectedRef.current = true;
         retryDelayMs = 2000;
         if (hasConnectedOnce) {
           refreshConversations();
@@ -639,6 +641,7 @@ export function MessengerProvider({ children }: { children: ReactNode }) {
       });
 
       es.onerror = () => {
+        isSseConnectedRef.current = false;
         // Tickets are strictly single-use: close stale EventSource and mint a fresh ticket on backoff
         es.close();
         if (eventSource === es) {
@@ -648,10 +651,58 @@ export function MessengerProvider({ children }: { children: ReactNode }) {
       };
     }
 
+    const handleResumeReconnect = () => {
+      if (!isSubscribed) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      if (!isSseConnectedRef.current) {
+        retryDelayMs = 2000;
+        if (reconnectTimer) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
+        void connectWithFreshTicket();
+      }
+      refreshConversations();
+      if (activeConversationIdRef.current) {
+        setSyncNonce((n) => n + 1);
+      }
+    };
+
+    window.addEventListener('online', handleResumeReconnect);
+    window.addEventListener('pageshow', handleResumeReconnect);
+
+    // Lightweight visibility-aware fallback poll:
+    // - When SSE is disconnected/degraded: 4s active-thread sync, 8s conversation-list sync
+    // - When SSE is connected: gentle 16s active-thread safety reconciliation (covers multi-worker hosts)
+    let fallbackTick = 0;
+    const fallbackPollInterval = setInterval(() => {
+      if (!isSubscribed) return;
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+
+      fallbackTick += 1;
+      const sseLive = isSseConnectedRef.current;
+
+      if (!sseLive) {
+        if (activeConversationIdRef.current) {
+          setSyncNonce((n) => n + 1);
+        }
+        if (fallbackTick % 2 === 0) {
+          void refreshConversations();
+        }
+      } else if (activeConversationIdRef.current && fallbackTick % 4 === 0) {
+        setSyncNonce((n) => n + 1);
+      }
+    }, 4000);
+
     void connectWithFreshTicket();
 
     return () => {
       isSubscribed = false;
+      isSseConnectedRef.current = false;
+      clearInterval(fallbackPollInterval);
+      window.removeEventListener('online', handleResumeReconnect);
+      window.removeEventListener('pageshow', handleResumeReconnect);
       if (reconnectTimer) {
         clearTimeout(reconnectTimer);
         reconnectTimer = null;

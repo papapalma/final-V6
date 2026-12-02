@@ -18,6 +18,7 @@ jest.mock('@/lib/supabase-admin', () => ({
 
 import {
   parseStoredSubscription,
+  scheduleBackgroundPush,
   sendPushNotificationToUser,
   sendPushNotificationToTargets,
 } from './pushService';
@@ -100,7 +101,8 @@ describe('pushService (JSONB schema + lazy VAPID + dual user_id/trainee_id deliv
         endpoint: 'https://fcm.googleapis.com/fcm/send/abc',
         keys: { auth: 'auth-1', p256dh: 'p256-1' },
       },
-      expect.stringContaining('Morning Attendance Reminder')
+      expect.stringContaining('Morning Attendance Reminder'),
+      { TTL: 86400, urgency: 'high' }
     );
     expect(updateChain.update).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -148,5 +150,12 @@ describe('pushService (JSONB schema + lazy VAPID + dual user_id/trainee_id deliv
         subscription: expect.objectContaining({ isActive: false }),
       })
     );
+  });
+
+  it('scheduleBackgroundPush executes task safely even outside a Next.js request scope', async () => {
+    const work = jest.fn(async () => 'done');
+    scheduleBackgroundPush(work, { source: 'test' });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(work).toHaveBeenCalledTimes(1);
   });
 });

@@ -1,11 +1,15 @@
 import { EventEmitter } from 'events';
 import crypto from 'crypto';
+import jwt from 'jsonwebtoken';
 import path from 'path';
 import { promises as fs } from 'fs';
 import { supabaseAdmin } from '@/lib/supabase-admin';
 import { logger } from '@/utils/logger';
 import { isUserSoftDeleted, isMissingDeletedAtColumnError } from '@/lib/userSoftDelete';
-import { sendPushNotificationToTargets } from '@/services/pushService';
+import {
+  scheduleBackgroundPush,
+  sendPushNotificationToTargets,
+} from '@/services/pushService';
 
 // Global Event Emitter and TTL caches anchored on globalThis so
 // separate Next.js App Router route chunks share the exact same instances.
@@ -42,6 +46,7 @@ const globalForMessenger = globalThis as typeof globalThis & {
   __bmdcProgramGcSyncCache?: Map<string, number>;
   __bmdcProgramGcSyncInFlight?: Map<string, Promise<void>>;
   __bmdcMessengerSseTickets?: Map<string, SseTicketEntry>;
+  __bmdcMessengerConsumedTicketJtis?: Map<string, number>;
   __bmdcMessengerRateLimits?: Map<string, number[]>;
 };
 
@@ -643,6 +648,74 @@ export async function resolveUserDetails(
   return userMap;
 }
 
+const POSTGREST_PAGE_SIZE = 1000;
+const PARTICIPANT_CONV_CHUNK_SIZE = 25;
+
+/**
+ * Execute a Supabase select query with `.range()` pagination so PostgREST's
+ * 1,000-row default response cap never silently truncates conversation participants.
+ * Gracefully supports test mocks that omit `.range()`.
+ */
+async function fetchAllPaginatedRows<T>(
+  buildQuery: () => any
+): Promise<{ data: T[]; error: any }> {
+  const rows: T[] = [];
+  let offset = 0;
+
+  while (true) {
+    const query = buildQuery();
+    const hasRange = typeof query?.range === 'function';
+    const { data, error } = hasRange
+      ? await query.range(offset, offset + POSTGREST_PAGE_SIZE - 1)
+      : await query;
+
+    if (error) {
+      return { data: rows, error };
+    }
+
+    const batch = (data || []) as T[];
+    rows.push(...batch);
+
+    if (!hasRange || batch.length < POSTGREST_PAGE_SIZE) {
+      break;
+    }
+    offset += POSTGREST_PAGE_SIZE;
+  }
+
+  return { data: rows, error: null };
+}
+
+/**
+ * Fetch all `conversation_participants` rows for a list of conversation IDs
+ * using small chunks + PostgREST range pagination (zero 1,000-row silent drops).
+ */
+async function fetchParticipantsForConversations<T = any>(
+  conversationIds: string[],
+  selectColumns: string
+): Promise<{ data: T[]; error: any }> {
+  const uniqueIds = Array.from(new Set(conversationIds.filter(Boolean)));
+  if (uniqueIds.length === 0) return { data: [], error: null };
+
+  const convChunks = chunkArray(uniqueIds, PARTICIPANT_CONV_CHUNK_SIZE);
+  const results = await Promise.all(
+    convChunks.map((convChunk) =>
+      fetchAllPaginatedRows<T>(() =>
+        supabaseAdmin
+          .from('conversation_participants')
+          .select(selectColumns)
+          .in('conversation_id', convChunk)
+      )
+    )
+  );
+
+  const firstErr = results.find((r) => r.error)?.error ?? null;
+  if (firstErr) {
+    return { data: [], error: firstErr };
+  }
+
+  return { data: results.flatMap((r) => r.data), error: null };
+}
+
 async function fetchUsersByIds(userIds: string[]): Promise<BasicUserRecord[]> {
   const uniqueIds = Array.from(new Set(userIds.filter(Boolean)));
   if (uniqueIds.length === 0) return [];
@@ -682,13 +755,112 @@ async function fetchUsersByIds(userIds: string[]): Promise<BasicUserRecord[]> {
   return rows;
 }
 
+/**
+ * Union tenant member user IDs from `users_tenants` (canonical tenant membership table)
+ * plus approved trainee links in `trainee_accounts` and `trainees` so legacy trainees
+ * without a `users_tenants` row still appear in contacts and Program Group Chats.
+ * Note: `users` has no `tenant_id` column in the live Postgres schema.
+ */
 async function fetchTenantMemberUserIds(tenantId: string): Promise<string[]> {
-  const { data, error } = await supabaseAdmin
+  const [joinRes, traineeAccRes, directTraineeRes] = await Promise.all([
+    fetchAllPaginatedRows<{ user_id: string }>(() =>
+      supabaseAdmin
+        .from('users_tenants')
+        .select('user_id')
+        .eq('tenant_id', tenantId)
+    ),
+    fetchAllPaginatedRows<{ user_id: string | null }>(() =>
+      supabaseAdmin
+        .from('trainee_accounts')
+        .select('user_id')
+        .eq('tenant_id', tenantId)
+    ).catch(() => ({ data: [] as Array<{ user_id: string | null }>, error: null })),
+    fetchAllPaginatedRows<{
+      user_id: string | null;
+      registration_status?: string | null;
+      deleted_at?: string | null;
+    }>(() =>
+      supabaseAdmin
+        .from('trainees')
+        .select('user_id, registration_status, deleted_at')
+        .eq('tenant_id', tenantId)
+    ).catch(() => ({
+      data: [] as Array<{
+        user_id: string | null;
+        registration_status?: string | null;
+        deleted_at?: string | null;
+      }>,
+      error: null,
+    })),
+  ]);
+
+  if (joinRes.error) throw joinRes.error;
+
+  const memberIds = new Set<string>();
+  for (const r of joinRes.data) {
+    if (r?.user_id) memberIds.add(r.user_id);
+  }
+  for (const r of traineeAccRes.data || []) {
+    if (r?.user_id) memberIds.add(r.user_id);
+  }
+  for (const t of directTraineeRes.data || []) {
+    if (
+      t?.user_id &&
+      !t.deleted_at &&
+      (!t.registration_status ||
+        APPROVED_REGISTRATION_STATUSES.includes(
+          t.registration_status as (typeof APPROVED_REGISTRATION_STATUSES)[number]
+        ))
+    ) {
+      memberIds.add(t.user_id);
+    }
+  }
+
+  return Array.from(memberIds);
+}
+
+/**
+ * Verify a user belongs to `tenantId` via `users_tenants`, or via an approved
+ * trainee link in `trainee_accounts` / `trainees`.
+ */
+async function isUserInTenant(userId: string, tenantId: string): Promise<boolean> {
+  const { data: membership } = await supabaseAdmin
     .from('users_tenants')
     .select('user_id')
-    .eq('tenant_id', tenantId);
-  if (error) throw error;
-  return Array.from(new Set((data || []).map((r: any) => r.user_id).filter(Boolean)));
+    .eq('tenant_id', tenantId)
+    .eq('user_id', userId)
+    .maybeSingle();
+
+  if (membership?.user_id) {
+    return true;
+  }
+
+  const { data: traineeAcc } = await supabaseAdmin
+    .from('trainee_accounts')
+    .select('user_id')
+    .eq('tenant_id', tenantId)
+    .eq('user_id', userId)
+    .maybeSingle();
+
+  if (traineeAcc?.user_id) {
+    return true;
+  }
+
+  const { data: traineeRow } = await supabaseAdmin
+    .from('trainees')
+    .select('user_id, registration_status, deleted_at')
+    .eq('tenant_id', tenantId)
+    .eq('user_id', userId)
+    .maybeSingle();
+
+  return Boolean(
+    traineeRow?.user_id &&
+      !traineeRow.deleted_at &&
+      (!traineeRow.registration_status ||
+        APPROVED_REGISTRATION_STATUSES.includes(
+          traineeRow.registration_status as (typeof APPROVED_REGISTRATION_STATUSES)[number]
+        ))
+  );
 }
 
 /**
@@ -841,13 +1013,31 @@ async function fetchEnrolledTraineeUserIdsByProgram(
 export class MessengerService {
   /**
    * Issue a short-lived (30s) single-use SSE stream ticket bound to authenticated user + tenant.
+   * Signed as a stateless HMAC JWT when JWT_SECRET is configured so tickets work reliably
+   * across multi-worker / clustered Next.js processes while still blocking same-worker replay.
    */
   static createStreamTicket(userId: string, tenantId: string, role: string): string {
     assertNotSuperAdmin(role);
     const resolvedTenantId = requireMessengerTenantId(tenantId);
 
-    // Prune expired tickets opportunistically to bound memory
     const now = Date.now();
+    const secret = process.env.JWT_SECRET;
+    if (secret) {
+      const jti = crypto.randomBytes(16).toString('hex');
+      return jwt.sign(
+        {
+          purpose: 'messenger_sse',
+          userId,
+          tenantId: resolvedTenantId,
+          role,
+          jti,
+        },
+        secret,
+        { expiresIn: Math.floor(SSE_TICKET_TTL_MS / 1000) }
+      );
+    }
+
+    // Fallback for environments without JWT_SECRET
     if (sseTicketStore.size > 200) {
       for (const [key, entry] of sseTicketStore.entries()) {
         if (entry.expiresAt <= now) {
@@ -867,15 +1057,74 @@ export class MessengerService {
   }
 
   /**
-   * Consume a single-use SSE ticket, rejecting expired, soft-deleted, or super_admin sessions.
+   * Consume a single-use SSE ticket, rejecting expired, tampered, replayed,
+   * soft-deleted, or super_admin sessions.
    */
   static async consumeStreamTicket(ticket: string): Promise<SseTicketEntry | null> {
-    if (!ticket || !/^[0-9a-f]{48}$/i.test(ticket)) {
+    if (!ticket || typeof ticket !== 'string' || ticket.length > 1024) {
       return null;
     }
-    const entry = sseTicketStore.get(ticket);
-    sseTicketStore.delete(ticket);
-    if (!entry || entry.expiresAt <= Date.now()) {
+
+    const consumedJtis =
+      globalForMessenger.__bmdcMessengerConsumedTicketJtis ??
+      (globalForMessenger.__bmdcMessengerConsumedTicketJtis = new Map<string, number>());
+
+    const now = Date.now();
+    if (consumedJtis.size > 500) {
+      for (const [jtiKey, expMs] of consumedJtis.entries()) {
+        if (expMs <= now) consumedJtis.delete(jtiKey);
+      }
+    }
+
+    let entry: SseTicketEntry | null = null;
+
+    if (ticket.includes('.')) {
+      const secret = process.env.JWT_SECRET;
+      if (!secret) return null;
+      try {
+        const decoded = jwt.verify(ticket, secret) as {
+          purpose?: string;
+          userId?: string;
+          tenantId?: string;
+          role?: string;
+          jti?: string;
+          exp?: number;
+        };
+        if (
+          decoded.purpose !== 'messenger_sse' ||
+          !decoded.userId ||
+          !decoded.tenantId ||
+          !decoded.role ||
+          !decoded.jti
+        ) {
+          return null;
+        }
+        if (consumedJtis.has(decoded.jti)) {
+          return null;
+        }
+        const expMs = decoded.exp ? decoded.exp * 1000 : now + SSE_TICKET_TTL_MS;
+        consumedJtis.set(decoded.jti, expMs);
+        entry = {
+          userId: decoded.userId,
+          tenantId: decoded.tenantId,
+          role: decoded.role,
+          expiresAt: expMs,
+        };
+      } catch {
+        return null;
+      }
+    } else if (/^[0-9a-f]{48}$/i.test(ticket)) {
+      const stored = sseTicketStore.get(ticket);
+      sseTicketStore.delete(ticket);
+      if (!stored || stored.expiresAt <= now) {
+        return null;
+      }
+      entry = stored;
+    } else {
+      return null;
+    }
+
+    if (!entry || entry.expiresAt <= now) {
       return null;
     }
     if (entry.role === 'super_admin' || !isValidUuid(entry.tenantId)) {
@@ -1124,22 +1373,15 @@ export class MessengerService {
           return;
         }
 
-        // Batch-fetch existing participants across all resolved Program GCs in chunked queries
+        // Batch-fetch existing participants across all resolved Program GCs with pagination
         const allConvIds = resolvedConvs.map((c) => c.convId);
-        let existingPartsErr: any = null;
-        const existingPartBatches = await Promise.all(
-          chunkArray(allConvIds).map(async (convChunk) => {
-            const { data, error } = await supabaseAdmin
-              .from('conversation_participants')
-              .select('conversation_id, user_id')
-              .in('conversation_id', convChunk);
-            if (error) existingPartsErr = error;
-            return (data || []) as Array<{ conversation_id: string; user_id: string }>;
-          })
-        );
+        const { data: allExistingParts, error: existingPartsErr } =
+          await fetchParticipantsForConversations<{ conversation_id: string; user_id: string }>(
+            allConvIds,
+            'conversation_id, user_id'
+          );
 
         if (existingPartsErr) return;
-        const allExistingParts = existingPartBatches.flat();
 
         const existingByConv = new Map<string, Set<string>>();
         for (const p of (allExistingParts || []) as Array<{ conversation_id: string; user_id: string }>) {
@@ -1231,11 +1473,16 @@ export class MessengerService {
       force: options?.forceSync,
     });
 
-    // Fetch conversations where user is a participant
-    const { data: participations, error: partError } = await supabaseAdmin
-      .from('conversation_participants')
-      .select('conversation_id, last_read_at')
-      .eq('user_id', userId);
+    // Fetch ALL conversations where user is a participant (paginated past PostgREST 1,000-row cap)
+    const { data: participations, error: partError } = await fetchAllPaginatedRows<{
+      conversation_id: string;
+      last_read_at: string | null;
+    }>(() =>
+      supabaseAdmin
+        .from('conversation_participants')
+        .select('conversation_id, last_read_at')
+        .eq('user_id', userId)
+    );
 
     if (partError || !participations || participations.length === 0) {
       return [];
@@ -1244,9 +1491,9 @@ export class MessengerService {
     const conversationIds = participations.map((p) => p.conversation_id);
     const readMap = new Map(participations.map((p) => [p.conversation_id, p.last_read_at]));
 
-    // Fetch tenant-scoped conversation metadata and participants with last_read_at in parallel
+    // Fetch tenant-scoped conversation metadata and paginated participants in parallel
     const convChunks = chunkArray(conversationIds);
-    const [convBatches, allPartBatches] = await Promise.all([
+    const [convBatches, allParticipantsRes] = await Promise.all([
       Promise.all(
         convChunks.map(async (convChunk) => {
           const { data, error } = await supabaseAdmin
@@ -1266,15 +1513,12 @@ export class MessengerService {
           return { data: data || [], error };
         })
       ),
-      Promise.all(
-        convChunks.map(async (convChunk) => {
-          const { data } = await supabaseAdmin
-            .from('conversation_participants')
-            .select('conversation_id, user_id, joined_at, last_read_at')
-            .in('conversation_id', convChunk);
-          return data || [];
-        })
-      ),
+      fetchParticipantsForConversations<{
+        conversation_id: string;
+        user_id: string;
+        joined_at?: string;
+        last_read_at?: string;
+      }>(conversationIds, 'conversation_id, user_id, joined_at, last_read_at'),
     ]);
 
     if (convBatches.some((b) => b.error)) {
@@ -1291,7 +1535,7 @@ export class MessengerService {
         const bTime = b.last_message_at ? new Date(b.last_message_at).getTime() : 0;
         return bTime - aTime;
       });
-    const allParticipants = allPartBatches.flat();
+    const allParticipants = allParticipantsRes.data;
     const allUserIds = Array.from<string>(new Set(allParticipants.map((p: any) => p.user_id)));
     const userDetailsMap = await resolveUserDetails(allUserIds, {
       bypassCache: options?.forceSync,
@@ -1715,13 +1959,8 @@ export class MessengerService {
         if (cachedPartner?.role === 'super_admin') {
           throw new MessengerError('Messenger is disabled for Super Admin accounts', 403);
         }
-        const { data: partnerTenant } = await supabaseAdmin
-          .from('users_tenants')
-          .select('user_id')
-          .eq('tenant_id', resolvedTenantId)
-          .eq('user_id', otherId)
-          .maybeSingle();
-        if (!partnerTenant) {
+        const partnerActive = await isUserInTenant(otherId, resolvedTenantId);
+        if (!partnerActive) {
           throw new MessengerError('Access denied: Conversation partner is not available', 403);
         }
       }
@@ -1780,31 +2019,30 @@ export class MessengerService {
       recipients: recipientUserIds,
     });
 
-    // Fire-and-forget privacy-safe Web Push for offline/background PWA recipients
+    // Schedule privacy-safe Web Push for offline/background PWA recipients via Next.js after()
     // (never exposes raw private message content on device lock screens or push relays)
     const pushRecipientIds = recipientUserIds.filter((uid: string) => uid !== senderId);
     if (pushRecipientIds.length > 0) {
-      void sendPushNotificationToTargets(
-        resolvedTenantId,
-        { userIds: pushRecipientIds },
-        {
-          title: `New message from ${messagePayload.senderName}`,
-          body: sanitizedAttachment
-            ? 'Sent you an attachment — open Messenger to view'
-            : 'Open BMDC Messenger to read your message',
-          tag: `messenger-${conversationId}`,
-          url: `/messages?conversation=${encodeURIComponent(conversationId)}`,
-          data: {
-            type: 'messenger',
-            conversationId,
-          },
-        }
-      ).catch((pushErr) => {
-        logger.warn('Background messenger push notification failed', {
-          conversationId,
-          error: String(pushErr),
-        });
-      });
+      scheduleBackgroundPush(
+        () =>
+          sendPushNotificationToTargets(
+            resolvedTenantId,
+            { userIds: pushRecipientIds },
+            {
+              title: `New message from ${messagePayload.senderName}`,
+              body: sanitizedAttachment
+                ? 'Sent you an attachment — open Messenger to view'
+                : 'Open BMDC Messenger to read your message',
+              tag: `messenger-${conversationId}`,
+              url: `/messages?conversation=${encodeURIComponent(conversationId)}`,
+              data: {
+                type: 'messenger',
+                conversationId,
+              },
+            }
+          ),
+        { conversationId, source: 'messenger' }
+      );
     }
 
     return messagePayload;
@@ -1987,7 +2225,11 @@ export class MessengerService {
     assertNotSuperAdmin(effectiveActorRole);
     assertNotSuperAdmin(actor.role);
 
-    if (!(actorTenantsRes.data || []).some((t: any) => t.tenant_id?.toLowerCase() === resolvedActorTenantId.toLowerCase())) {
+    const actorInTenant =
+      (actorTenantsRes.data || []).some(
+        (t: any) => t.tenant_id?.toLowerCase() === resolvedActorTenantId.toLowerCase()
+      ) || (await isUserInTenant(userAId, resolvedActorTenantId));
+    if (!actorInTenant) {
       throw new MessengerError('Cannot start a conversation outside your organization', 403);
     }
 
@@ -2022,9 +2264,10 @@ export class MessengerService {
       is_primary?: boolean;
     }>;
 
-    const inSameTenant = recipientTenantList.some(
-      (t) => t.tenant_id?.toLowerCase() === resolvedActorTenantId.toLowerCase()
-    );
+    const inSameTenant =
+      recipientTenantList.some(
+        (t) => t.tenant_id?.toLowerCase() === resolvedActorTenantId.toLowerCase()
+      ) || (await isUserInTenant(userBId, resolvedActorTenantId));
     if (!inSameTenant) {
       throw new MessengerError('Cannot start a conversation with a user outside your organization', 403);
     }

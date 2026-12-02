@@ -843,7 +843,7 @@ describe('MessengerService', () => {
       ).toThrow(MessengerError);
 
       const ticket = MessengerService.createStreamTicket(LOCAL_ADMIN_A_ID, TENANT_A, 'local_admin');
-      expect(ticket).toMatch(/^[0-9a-f]{48}$/i);
+      expect(ticket).toMatch(/^([0-9a-f]{48}|[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)$/i);
 
       const firstUse = await MessengerService.consumeStreamTicket(ticket);
       expect(firstUse).toMatchObject({

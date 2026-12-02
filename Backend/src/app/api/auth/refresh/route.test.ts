@@ -69,27 +69,53 @@ describe('POST /api/auth/refresh', () => {
 
     mockFrom.mockImplementation((table: string) => {
       if (table === 'users') {
-        return makeChain({
-          data: {
-            id: 'user-1',
-            email: 'staff@bmdc.ph',
-            username: 'staff_user',
-            role: 'local_admin',
-            tenant_id: 'tenant-primary',
-            preferred_language: 'fil',
-            deleted_at: null,
-          },
-          error: null,
-        });
+        return {
+          select: jest.fn().mockImplementation((cols: string) => {
+            if (cols.includes('tenant_id')) {
+              return {
+                eq: jest.fn().mockReturnThis(),
+                single: jest.fn().mockResolvedValue({
+                  data: null,
+                  error: { code: '42703', message: 'column users.tenant_id does not exist' },
+                }),
+              };
+            }
+            return {
+              eq: jest.fn().mockReturnThis(),
+              single: jest.fn().mockResolvedValue({
+                data: {
+                  id: 'user-1',
+                  email: 'staff@bmdc.ph',
+                  username: 'staff_user',
+                  role: 'local_admin',
+                  preferred_language: 'fil',
+                  deleted_at: null,
+                },
+                error: null,
+              }),
+            };
+          }),
+        };
       }
       if (table === 'users_tenants') {
-        return makeChain({ data: { tenant_id: 'tenant-secondary' }, error: null });
-      }
-      if (table === 'tenants') {
-        return makeChain({
-          data: { id: 'tenant-secondary', name: 'Secondary Center', status: 'active' },
-          error: null,
-        });
+        return {
+          select: jest.fn().mockReturnThis(),
+          eq: jest.fn().mockResolvedValue({
+            data: [
+              {
+                tenant_id: 'tenant-primary',
+                is_primary: true,
+                tenants: { id: 'tenant-primary', name: 'Primary Center', status: 'active' },
+              },
+              {
+                tenant_id: 'tenant-secondary',
+                is_primary: false,
+                tenants: { id: 'tenant-secondary', name: 'Secondary Center', status: 'active' },
+              },
+            ],
+            error: null,
+          }),
+        };
       }
       return makeChain({ data: null, error: null });
     });

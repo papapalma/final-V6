@@ -33,7 +33,7 @@ describe('Backend Web Push helpers & event triggers', () => {
     mockSendNotification.mockResolvedValue({ statusCode: 201 });
   });
 
-  it('sendPushNotificationToRoles deduplicates across users_tenants and users and honors excludeUserIds', async () => {
+  it('sendPushNotificationToRoles resolves tenant role members via users_tenants and honors excludeUserIds', async () => {
     mockFrom.mockImplementation((table: string) => {
       if (table === 'users_tenants') {
         return {
@@ -41,20 +41,9 @@ describe('Backend Web Push helpers & event triggers', () => {
           eq: jest.fn().mockResolvedValue({
             data: [
               { user_id: 'admin-1', user: { id: 'admin-1', role: 'local_admin' } },
+              { user_id: 'coord-1', user: { id: 'coord-1', role: 'staff_training_coordinator' } },
+              { user_id: 'excluded-admin', user: { id: 'excluded-admin', role: 'local_admin' } },
               { user_id: 'trainee-1', user: { id: 'trainee-1', role: 'trainee' } },
-            ],
-            error: null,
-          }),
-        };
-      }
-      if (table === 'users') {
-        return {
-          select: jest.fn().mockReturnThis(),
-          eq: jest.fn().mockResolvedValue({
-            data: [
-              { id: 'admin-1', role: 'local_admin' },
-              { id: 'coord-1', role: 'staff_training_coordinator' },
-              { id: 'excluded-admin', role: 'local_admin' },
             ],
             error: null,
           }),

@@ -3,6 +3,9 @@ import { handleOptionsRequest, addCorsHeaders } from '@/middleware/cors';
 import { authenticateUser } from '@/middleware/auth';
 import { isValidUuid, messengerEvents, MessengerService } from '@/services/messengerService';
 
+export const dynamic = 'force-dynamic';
+export const runtime = 'nodejs';
+
 export function OPTIONS(request: NextRequest) {
   return handleOptionsRequest(request);
 }
@@ -98,7 +101,7 @@ export async function GET(request: NextRequest) {
         }
       };
 
-      safeEnqueue(`event: connected\ndata: ${JSON.stringify({ userId: currentUserId })}\n\n`);
+      safeEnqueue(`retry: 3000\nevent: connected\ndata: ${JSON.stringify({ userId: currentUserId })}\n\n`);
 
       // Strip internal recipients + tenantId from emitted SSE payloads
       const onNewMessage = (data: {
@@ -157,7 +160,7 @@ export async function GET(request: NextRequest) {
 
       heartbeatInterval = setInterval(() => {
         safeEnqueue(': heartbeat\n\n');
-      }, 20000);
+      }, 15000);
 
       request.signal.addEventListener('abort', cleanup);
     },
@@ -172,6 +175,8 @@ export async function GET(request: NextRequest) {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',
       'Connection': 'keep-alive',
+      'X-Accel-Buffering': 'no',
+      'Content-Encoding': 'none',
     },
   });
 

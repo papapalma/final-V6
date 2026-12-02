@@ -207,6 +207,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (typeof window === 'undefined' || typeof Notification === 'undefined') return;
     if (Notification.permission !== 'granted') return;
 
+    let lastVisibilitySyncAt = 0;
+
     const syncIfOnline = () => {
       if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
       void syncPushSubscriptions().catch((err) => {
@@ -214,10 +216,37 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       });
     };
 
+    const handleVisibilityChange = () => {
+      if (typeof document === 'undefined' || document.visibilityState !== 'visible') return;
+      const now = Date.now();
+      if (now - lastVisibilitySyncAt < 60_000) return;
+      lastVisibilitySyncAt = now;
+      syncIfOnline();
+    };
+
+    const handleSwMessage = (event: MessageEvent) => {
+      if (event.data?.type === 'PUSH_SUBSCRIPTION_CHANGED') {
+        syncIfOnline();
+      }
+    };
+
     syncIfOnline();
     window.addEventListener('online', syncIfOnline);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    const sw =
+      typeof navigator !== 'undefined' && 'serviceWorker' in navigator
+        ? navigator.serviceWorker
+        : undefined;
+    if (typeof sw?.addEventListener === 'function') {
+      sw.addEventListener('message', handleSwMessage);
+    }
+
     return () => {
       window.removeEventListener('online', syncIfOnline);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      if (typeof sw?.removeEventListener === 'function') {
+        sw.removeEventListener('message', handleSwMessage);
+      }
     };
   }, [user?.id, user?.tenantId]);
 

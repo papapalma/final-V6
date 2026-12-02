@@ -32,6 +32,34 @@ export interface PushSubscriptionState {
   requiresIosInstall: boolean;
 }
 
+export interface PushDiagnostics {
+  supported: boolean;
+  permission: NotificationPermission | 'unsupported';
+  swActive: boolean;
+  browserSubscribed: boolean;
+  serverSubscriptionCount: number;
+  currentEndpointRegistered: boolean;
+  isStandalone: boolean;
+  isIOS: boolean;
+}
+
+export interface TestPushResult {
+  sent: number;
+  failed: number;
+  removed: number;
+  activeSubscriptions: number;
+  vapidConfigured: boolean;
+  errors: string[];
+}
+
+function keysEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 let syncInFlight: Promise<void> | null = null;
 
 function isIosNonStandalone(): boolean {
@@ -190,12 +218,23 @@ export async function subscribeToPushNotifications(): Promise<string | null> {
       return null;
     }
 
-    // Reuse existing browser push subscription when available, otherwise subscribe
+    const expectedServerKey = urlBase64ToUint8Array(vapidKey);
+
+    // Reuse existing browser push subscription ONLY if its VAPID applicationServerKey matches
     let pushSubscription = await registration.pushManager.getSubscription();
+    if (pushSubscription?.options?.applicationServerKey) {
+      const existingKeyBytes = new Uint8Array(pushSubscription.options.applicationServerKey);
+      if (!keysEqual(existingKeyBytes, expectedServerKey)) {
+        logger.info('[PUSH] Stale VAPID key detected on device — re-subscribing');
+        await pushSubscription.unsubscribe().catch(() => {});
+        pushSubscription = null;
+      }
+    }
+
     if (!pushSubscription) {
       pushSubscription = await registration.pushManager.subscribe({
         userVisibleOnly: true,
-        applicationServerKey: urlBase64ToUint8Array(vapidKey) as unknown as BufferSource,
+        applicationServerKey: expectedServerKey as unknown as BufferSource,
       });
     }
 
@@ -338,6 +377,80 @@ export async function getCurrentDevicePushEndpoint(): Promise<string | null> {
     logger.error('[PUSH] Error getting push endpoint', { error });
     return null;
   }
+}
+
+/**
+ * Gather live push diagnostics for Settings → PWA troubleshooting on mobile & desktop.
+ */
+export async function getPushDiagnostics(): Promise<PushDiagnostics> {
+  const ios =
+    typeof navigator !== 'undefined' &&
+    /iPad|iPhone|iPod/.test(navigator.userAgent) &&
+    !(window as any)?.MSStream;
+  const standalone =
+    typeof window !== 'undefined' &&
+    Boolean(
+      window.matchMedia?.('(display-mode: standalone)')?.matches ||
+        (navigator as any)?.standalone === true
+    );
+  const supported = isPushNotificationSupported();
+  const permission: NotificationPermission | 'unsupported' = supported
+    ? Notification.permission
+    : 'unsupported';
+
+  if (!supported) {
+    return {
+      supported: false,
+      permission,
+      swActive: false,
+      browserSubscribed: false,
+      serverSubscriptionCount: 0,
+      currentEndpointRegistered: false,
+      isStandalone: standalone,
+      isIOS: ios,
+    };
+  }
+
+  const [registration, serverSubs] = await Promise.all([
+    getActiveServiceWorkerRegistration(1500),
+    getUserPushSubscriptions(),
+  ]);
+
+  const activeServerSubs = serverSubs.filter((s) => s.isActive);
+  const browserSub = registration
+    ? await registration.pushManager.getSubscription().catch(() => null)
+    : null;
+  const currentEndpoint = browserSub?.endpoint || null;
+
+  return {
+    supported: true,
+    permission,
+    swActive: Boolean(registration?.active),
+    browserSubscribed: Boolean(browserSub),
+    serverSubscriptionCount: activeServerSubs.length,
+    currentEndpointRegistered: Boolean(
+      currentEndpoint && activeServerSubs.some((s) => s.endpoint === currentEndpoint)
+    ),
+    isStandalone: standalone,
+    isIOS: ios,
+  };
+}
+
+/**
+ * Ask the backend to dispatch a real Web Push test notification to this user's devices.
+ */
+export async function sendTestPushNotification(): Promise<TestPushResult> {
+  const response = await api.post<TestPushResult>('/push-subscriptions/test', {});
+  return (
+    response.data ?? {
+      sent: 0,
+      failed: 0,
+      removed: 0,
+      activeSubscriptions: 0,
+      vapidConfigured: false,
+      errors: ['Unexpected empty response from server'],
+    }
+  );
 }
 
 /**

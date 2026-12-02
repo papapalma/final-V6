@@ -19,6 +19,12 @@
   --ratio-golden-split-side: 38.2%;
   --aspect-golden: 1.618 / 1;
 
+  /* OS Safe-Area Insets (read by floating controls) */
+  --safe-area-top: env(safe-area-inset-top, 0px);
+  --safe-area-right: env(safe-area-inset-right, 0px);
+  --safe-area-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-area-left: env(safe-area-inset-left, 0px);
+
   /* 60% Dominant Neutral Canvas & Card Surfaces */
   --background: #f8fafc;
   --foreground: #0f172a;
@@ -509,6 +515,16 @@
   }
 }
 
+.messenger-fab {
+  transition: box-shadow 160ms var(--ease-out);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .messenger-fab:hover {
+    box-shadow: 0 20px 25px -5px rgba(37, 99, 235, 0.35), 0 8px 10px -6px rgba(37, 99, 235, 0.25);
+  }
+}
+
 @keyframes messenger-shimmer-pulse {
   0%,
   100% {
@@ -947,6 +963,10 @@
   .lang-segment-btn {
     transform: none !important;
     transition: opacity 140ms ease, background-color 140ms ease, color 140ms ease !important;
+  }
+
+  .messenger-fab {
+    transition: opacity 150ms ease !important;
   }
 
   .settings-disclosure-in,

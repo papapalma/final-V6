@@ -65,7 +65,7 @@ describe('Messenger SSE & Ticket Route Security', () => {
     expect(ticketRes.status).toBe(200);
     const ticketBody = await ticketRes.json();
     const ticket = ticketBody.data.ticket;
-    expect(ticket).toMatch(/^[0-9a-f]{48}$/i);
+    expect(ticket).toMatch(/^([0-9a-f]{48}|[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)$/i);
 
     const abortController = new AbortController();
     const streamReq = new NextRequest(

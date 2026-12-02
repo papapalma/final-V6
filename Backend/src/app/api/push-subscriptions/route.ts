@@ -63,6 +63,17 @@ export const POST = withErrorHandler(async (request: NextRequest) => {
       role === 'trainee' ? await resolveTraineeForUser(userId, role) : null;
     const traineeId = resolvedTrainee?.id ?? null;
 
+    // Ensure a shared mobile device endpoint belongs exclusively to the active user
+    try {
+      await supabaseAdmin
+        .from('push_subscriptions')
+        .delete()
+        .eq('subscription->>endpoint', validated.endpoint)
+        .neq('user_id', userId);
+    } catch {
+      // Non-fatal if PostgREST JSONB path filter isn't supported in a test mock
+    }
+
     // Load user's existing subscriptions to match endpoint idempotently
     const { data: existingRows, error: checkError } = await supabaseAdmin
       .from('push_subscriptions')

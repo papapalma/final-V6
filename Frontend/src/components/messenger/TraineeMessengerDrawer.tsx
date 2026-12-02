@@ -1,9 +1,11 @@
-import React from 'react';
+import React, { useCallback, useMemo } from 'react';
 import { motion, AnimatePresence, useReducedMotion } from 'motion/react';
 import { useMessenger } from '../../contexts/MessengerContext';
 import { ConversationList } from './ConversationList';
 import { ChatThread } from './ChatThread';
 import { NotificationBadge, formatBadgeAriaLabel } from '../ui/notification-badge';
+import { IDLE_DIM_OPACITY, computeDrawerPlacement } from './fabPosition';
+import { useDraggableFab } from './useDraggableFab';
 import { MessageSquare, X } from 'lucide-react';
 
 const EASE_OUT: [number, number, number, number] = [0.23, 1, 0.32, 1];
@@ -16,7 +18,24 @@ export const TraineeMessengerDrawer: React.FC = () => {
     activeConversationId,
     setActiveConversationId,
   } = useMessenger();
-  const prefersReducedMotion = useReducedMotion();
+  const prefersReducedMotion = Boolean(useReducedMotion());
+
+  const handleToggleDrawer = useCallback(() => {
+    setIsDrawerOpen(!isDrawerOpen);
+  }, [isDrawerOpen, setIsDrawerOpen]);
+
+  const { x, y, docked, viewport, isDragging, isPressed, isHovered, isDimmed, handlers } =
+    useDraggableFab({
+      isDrawerOpen,
+      totalUnreadCount,
+      prefersReducedMotion,
+      onToggleDrawer: handleToggleDrawer,
+    });
+
+  const drawerPlacement = useMemo(
+    () => computeDrawerPlacement(docked, viewport),
+    [docked, viewport],
+  );
 
   const handleSelectConversation = (conversationId: string) => {
     setActiveConversationId(conversationId);
@@ -32,21 +51,52 @@ export const TraineeMessengerDrawer: React.FC = () => {
     'unread message',
   );
 
+  const fabScale = prefersReducedMotion
+    ? 1
+    : isDragging
+      ? 1.06
+      : isPressed
+        ? 0.94
+        : isHovered
+          ? 1.04
+          : 1;
+
+  const fabOpacity = isDimmed ? IDLE_DIM_OPACITY : 1;
+
   return (
     <>
-      {/* Floating Messenger Dock Button (56px harmonic touch target) */}
+      {/* Movable Floating Messenger Dock Button (56px harmonic touch target) */}
       <motion.button
         type="button"
-        whileHover={prefersReducedMotion ? undefined : { scale: 1.04 }}
-        whileTap={prefersReducedMotion ? undefined : { scale: 0.94 }}
-        transition={{ duration: 0.14, ease: EASE_OUT }}
-        onClick={() => setIsDrawerOpen(!isDrawerOpen)}
-        className="fixed bottom-20 right-4 z-40 flex size-14 items-center justify-center overflow-visible rounded-full border border-white/20 bg-gradient-to-tr from-blue-600 to-indigo-600 text-white shadow-lg shadow-blue-600/25 transition-shadow hover:shadow-xl hover:shadow-blue-600/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 lg:bottom-6 sm:right-6 no-print"
+        data-testid="messenger-fab"
+        data-dock-side={docked.side}
+        data-dragging={isDragging ? 'true' : 'false'}
+        data-dimmed={isDimmed ? 'true' : 'false'}
+        initial={false}
+        animate={{ scale: fabScale, opacity: fabOpacity }}
+        transition={{
+          scale: { duration: prefersReducedMotion ? 0 : 0.14, ease: EASE_OUT },
+          opacity: {
+            duration: prefersReducedMotion ? 0.15 : isDimmed ? 0.3 : 0.15,
+            ease: EASE_OUT,
+          },
+        }}
+        style={{
+          x,
+          y,
+          willChange: isPressed || isDragging ? 'transform' : 'auto',
+        }}
+        {...handlers}
+        className={`messenger-fab fixed top-0 left-0 z-40 flex size-14 touch-none select-none items-center justify-center overflow-visible rounded-full border border-white/20 bg-gradient-to-tr from-blue-600 to-indigo-600 text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 no-print ${
+          isDragging
+            ? 'cursor-grabbing shadow-2xl shadow-blue-600/35'
+            : 'cursor-grab shadow-lg shadow-blue-600/25'
+        }`}
         title={dockAriaLabel}
         aria-label={dockAriaLabel}
         aria-expanded={isDrawerOpen}
       >
-        <MessageSquare className="size-6" />
+        <MessageSquare className="size-6 pointer-events-none" />
 
         {/* Live Unread Badge */}
         <NotificationBadge
@@ -61,26 +111,41 @@ export const TraineeMessengerDrawer: React.FC = () => {
       <AnimatePresence>
         {isDrawerOpen && (
           <motion.div
+            data-testid="messenger-drawer"
             initial={
               prefersReducedMotion
                 ? { opacity: 0 }
-                : { opacity: 0, y: 16, scale: 0.94 }
+                : {
+                    opacity: 0,
+                    x: drawerPlacement.enterX,
+                    y: drawerPlacement.enterY,
+                    scale: 0.94,
+                  }
             }
-            animate={{ opacity: 1, y: 0, scale: 1 }}
+            animate={{ opacity: 1, x: 0, y: 0, scale: 1 }}
             exit={
               prefersReducedMotion
                 ? { opacity: 0 }
-                : { opacity: 0, y: 16, scale: 0.94 }
+                : {
+                    opacity: 0,
+                    x: drawerPlacement.enterX,
+                    y: drawerPlacement.enterY,
+                    scale: 0.94,
+                  }
             }
             transition={
               prefersReducedMotion
                 ? { duration: 0.16, ease: 'easeOut' }
                 : { type: 'spring', duration: 0.28, bounce: 0.08 }
             }
-            style={{ transformOrigin: 'bottom right' }}
+            style={{
+              ...drawerPlacement.positionStyle,
+              zIndex: drawerPlacement.zIndex,
+              transformOrigin: drawerPlacement.transformOrigin,
+            }}
             role="dialog"
             aria-label="Messenger drawer"
-            className="fixed bottom-[84px] right-3 left-3 z-40 flex h-[72dvh] max-h-[85dvh] w-auto flex-col overflow-hidden rounded-2xl border border-border bg-card/95 shadow-2xl backdrop-blur-xl sm:bottom-24 sm:left-auto sm:right-6 sm:h-[580px] sm:w-[380px] no-print"
+            className="fixed flex flex-col overflow-hidden rounded-2xl border border-border bg-card/95 shadow-2xl backdrop-blur-xl no-print"
           >
             {/* Drawer Header Bar (36px harmonic bar) */}
             <div className="flex h-9 w-full shrink-0 items-center justify-between border-b border-border bg-muted/60 px-3">

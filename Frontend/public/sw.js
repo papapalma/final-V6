@@ -1,6 +1,6 @@
 // Service Worker for Bongabong Manpower Development Center (BMDC) PWA
-const CACHE_NAME = 'bmdc-pwa-static-v6';
-const DATA_CACHE_NAME = 'bmdc-pwa-data-v6';
+const CACHE_NAME = 'bmdc-pwa-static-v8';
+const DATA_CACHE_NAME = 'bmdc-pwa-data-v8';
 
 // Sensitive or live endpoints that must NEVER be cached in DATA_CACHE_NAME
 const NON_CACHEABLE_API_PREFIXES = [
@@ -221,7 +221,9 @@ self.addEventListener('push', (event) => {
     badge: data.badge || '/icons/bmdc-logo-72x72.png',
     tag: data.tag || 'bmdc-notification',
     renotify: Boolean(data.tag),
-    vibrate: [100, 50, 100],
+    vibrate: [200, 100, 200],
+    silent: false,
+    requireInteraction: false,
     data: {
       url: data.url || '/'
     }
@@ -229,6 +231,34 @@ self.addEventListener('push', (event) => {
 
   event.waitUntil(
     self.registration.showNotification(data.title || 'BMDC Training Portal', options)
+  );
+});
+
+// Recover when the push service rotates a device endpoint in the background
+self.addEventListener('pushsubscriptionchange', (event) => {
+  event.waitUntil(
+    (async () => {
+      try {
+        const applicationServerKey = event.oldSubscription?.options?.applicationServerKey;
+        if (applicationServerKey && self.registration?.pushManager) {
+          await self.registration.pushManager.subscribe({
+            userVisibleOnly: true,
+            applicationServerKey,
+          });
+        }
+      } catch {
+        // Fallback: next foreground open will re-subscribe via syncPushSubscriptions()
+      }
+
+      const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+      clients.forEach((client) => {
+        try {
+          client.postMessage({ type: 'PUSH_SUBSCRIPTION_CHANGED' });
+        } catch {
+          // Ignore unreachable clients
+        }
+      });
+    })()
   );
 });
 
