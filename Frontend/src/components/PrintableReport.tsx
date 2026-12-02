@@ -17,6 +17,8 @@ import {
 } from '../utils/printFormatters';
 import { useBranding } from '../contexts/BrandingContext';
 import { BrandLogo } from './BrandLogo';
+import type { AttendanceReport } from '../services/reportService';
+import type { ReportSectionKey } from '../utils/reportSectionExport';
 
 /**
  * Props interface for the PrintableReport component
@@ -30,7 +32,7 @@ export interface PrintableReportProps {
   generatedAt: string;
   
   // Summary statistics
-  summaryStats: {
+  summaryStats?: {
     totalLendings: number;
     itemsReturned: number;
     activeLoans: number;
@@ -40,9 +42,9 @@ export interface PrintableReportProps {
   };
   
   // Chart data (already in table-friendly format)
-  activityData: Array<{ date: string; borrowed: number; returned: number }>;
-  categoryData: Array<{ name: string; value: number }>;
-  programData: Array<{
+  activityData?: Array<{ date: string; borrowed: number; returned: number }>;
+  categoryData?: Array<{ name: string; value: number }>;
+  programData?: Array<{
     id?: string;
     program: string;
     trainees?: number;
@@ -53,6 +55,13 @@ export interface PrintableReportProps {
     status?: string;
     students?: string[];
   }>;
+
+  // Optional attendance analytics report
+  attendanceReport?: AttendanceReport | null;
+
+  // Optional scoped single-section printing
+  printSection?: ReportSectionKey | null;
+  filterSummary?: string;
 
   // Optional official report enhancements
   employmentData?: Array<{
@@ -134,13 +143,14 @@ interface PrintMetadataProps {
   dateTo: string;
   reportType: string;
   generatedAt: string;
+  filterSummary?: string;
   generatedBy?: {
     name?: string;
     role?: string;
   };
 }
 
-function PrintMetadata({ dateFrom, dateTo, reportType, generatedAt, generatedBy }: PrintMetadataProps) {
+function PrintMetadata({ dateFrom, dateTo, reportType, generatedAt, filterSummary, generatedBy }: PrintMetadataProps) {
   return (
     <div className="print-metadata mb-4 p-2.5 bg-gray-50 border border-gray-200 rounded text-xs space-y-1">
       <p className="m-0 text-gray-800">
@@ -149,6 +159,11 @@ function PrintMetadata({ dateFrom, dateTo, reportType, generatedAt, generatedBy 
       <p className="m-0 text-gray-800">
         <strong className="font-semibold text-gray-900">Report Type:</strong> {formatReportType(reportType)}
       </p>
+      {filterSummary && (
+        <p className="m-0 text-gray-800">
+          <strong className="font-semibold text-gray-900">Active Filters:</strong> {filterSummary}
+        </p>
+      )}
       <p className="m-0 text-gray-800">
         <strong className="font-semibold text-gray-900">Generated:</strong> {formatPrintTimestamp(new Date(generatedAt))}
       </p>
@@ -332,10 +347,10 @@ function CategoryDistributionTable({ data }: CategoryDistributionTableProps) {
  * Requirement: 7.6, 3.7
  */
 interface ProgramEnrollmentTableProps {
-  data: PrintableReportProps['programData'];
+  data: NonNullable<PrintableReportProps['programData']>;
 }
 
-function resolveProgramTraineeCount(row: PrintableReportProps['programData'][number]): any {
+function resolveProgramTraineeCount(row: NonNullable<PrintableReportProps['programData']>[number]): any {
   if ('trainees' in row) {
     return row.trainees;
   }
@@ -484,6 +499,158 @@ function EmploymentStatusPrintTable({ data }: EmploymentStatusPrintTableProps) {
 }
 
 /**
+ * AttendanceSummaryTable Sub-component
+ * Displays attendance KPI summary in a structured print table
+ */
+interface AttendanceSectionProps {
+  report: AttendanceReport;
+}
+
+function formatPrintRate(rate: number | undefined): string {
+  const value = typeof rate === 'number' && Number.isFinite(rate) ? rate : 0;
+  return `${value.toFixed(1)}%`;
+}
+
+function AttendanceSummaryTable({ report }: AttendanceSectionProps) {
+  const { summary } = report;
+  const unrecorded =
+    typeof summary.unrecorded === 'number'
+      ? summary.unrecorded
+      : Math.max(0, summary.totalExpectedRecords - summary.totalRecordedRecords);
+
+  return (
+    <div className="attendance-summary-table print-avoid-break mb-4">
+      <h2 className="text-xs font-bold uppercase tracking-wider text-gray-700 border-b pb-1 mb-2">
+        Attendance Summary
+      </h2>
+      <table className="print-table w-full border-collapse border border-gray-300 text-xs">
+        <tbody>
+          <tr className="border-b border-gray-300">
+            <th className="bg-gray-100 text-left p-2 border-r border-gray-300 w-1/4 font-semibold text-gray-700">Attendance Rate</th>
+            <td className="p-2 border-r border-gray-300 w-1/4 font-bold text-gray-900 tabular-nums">{formatPrintRate(summary.attendanceRate)}</td>
+            <th className="bg-gray-100 text-left p-2 border-r border-gray-300 w-1/4 font-semibold text-gray-700">Record Coverage</th>
+            <td className="p-2 w-1/4 font-bold text-gray-900 tabular-nums">{formatPrintRate(summary.recordCoverageRate)}</td>
+          </tr>
+          <tr className="border-b border-gray-300">
+            <th className="bg-gray-100 text-left p-2 border-r border-gray-300 w-1/4 font-semibold text-gray-700">Active Sessions</th>
+            <td className="p-2 border-r border-gray-300 w-1/4 font-bold text-gray-900 tabular-nums">{formatPrintValue(summary.activeSessions)} / {formatPrintValue(summary.totalSessions)}</td>
+            <th className="bg-gray-100 text-left p-2 border-r border-gray-300 w-1/4 font-semibold text-gray-700">Excluded Sessions</th>
+            <td className="p-2 w-1/4 font-bold text-gray-900 tabular-nums">{formatPrintValue(summary.excludedSessions)}</td>
+          </tr>
+          <tr className="border-b border-gray-300">
+            <th className="bg-gray-100 text-left p-2 border-r border-gray-300 w-1/4 font-semibold text-gray-700">Present</th>
+            <td className="p-2 border-r border-gray-300 w-1/4 font-bold text-gray-900 tabular-nums">{formatPrintValue(summary.present)}</td>
+            <th className="bg-gray-100 text-left p-2 border-r border-gray-300 w-1/4 font-semibold text-gray-700">Late</th>
+            <td className="p-2 w-1/4 font-bold text-gray-900 tabular-nums">{formatPrintValue(summary.late)}</td>
+          </tr>
+          <tr>
+            <th className="bg-gray-100 text-left p-2 border-r border-gray-300 w-1/4 font-semibold text-gray-700">Excused</th>
+            <td className="p-2 border-r border-gray-300 w-1/4 font-bold text-gray-900 tabular-nums">{formatPrintValue(summary.excused)}</td>
+            <th className="bg-gray-100 text-left p-2 border-r border-gray-300 w-1/4 font-semibold text-gray-700">Absent / Unrecorded</th>
+            <td className="p-2 w-1/4 font-bold text-gray-900 tabular-nums">{formatPrintValue(summary.absent)} / {formatPrintValue(unrecorded)}</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+/**
+ * AttendanceByProgramTable Sub-component
+ * Displays attendance breakdown per training program
+ */
+function AttendanceByProgramTable({ report }: AttendanceSectionProps) {
+  const rows = report.byProgram ?? [];
+  if (rows.length === 0) return null;
+
+  return (
+    <div className="attendance-by-program-table print-avoid-break mb-4">
+      <h2 className="text-xs font-bold uppercase tracking-wider text-gray-700 border-b pb-1 mb-2">
+        Attendance by Program
+      </h2>
+      <table className="print-table w-full border-collapse border border-gray-300 text-xs">
+        <thead>
+          <tr className="bg-gray-100 border-b border-gray-300">
+            <th className="p-2 border-r border-gray-300 text-left font-semibold text-gray-700">Program</th>
+            <th className="p-2 border-r border-gray-300 text-right font-semibold text-gray-700">Sessions</th>
+            <th className="p-2 border-r border-gray-300 text-right font-semibold text-gray-700">Present</th>
+            <th className="p-2 border-r border-gray-300 text-right font-semibold text-gray-700">Late</th>
+            <th className="p-2 border-r border-gray-300 text-right font-semibold text-gray-700">Excused</th>
+            <th className="p-2 border-r border-gray-300 text-right font-semibold text-gray-700">Absent</th>
+            <th className="p-2 text-right font-semibold text-gray-700">Rate</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((row) => (
+            <tr key={row.programId} className="border-b border-gray-200 odd:bg-white even:bg-gray-50/50">
+              <td className="p-2 border-r border-gray-300 text-gray-800">{row.programName}</td>
+              <td className="p-2 border-r border-gray-300 text-right font-medium text-gray-900 tabular-nums">{formatPrintValue(row.sessions)}</td>
+              <td className="p-2 border-r border-gray-300 text-right font-medium text-gray-900 tabular-nums">{formatPrintValue(row.present)}</td>
+              <td className="p-2 border-r border-gray-300 text-right font-medium text-gray-900 tabular-nums">{formatPrintValue(row.late)}</td>
+              <td className="p-2 border-r border-gray-300 text-right font-medium text-gray-900 tabular-nums">{formatPrintValue(row.excused)}</td>
+              <td className="p-2 border-r border-gray-300 text-right font-medium text-gray-900 tabular-nums">{formatPrintValue(row.absent)}</td>
+              <td className="p-2 text-right font-bold text-gray-900 tabular-nums">{formatPrintRate(row.attendanceRate)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+/**
+ * AttendanceByTraineeTable Sub-component
+ * Displays per-trainee attendance counts and rate
+ */
+function AttendanceByTraineeTable({ report }: AttendanceSectionProps) {
+  const rows = report.byTrainee ?? [];
+
+  return (
+    <div className="attendance-by-trainee-table mb-4">
+      <h2 className="text-xs font-bold uppercase tracking-wider text-gray-700 border-b pb-1 mb-2">
+        Attendance by Trainee ({rows.length})
+      </h2>
+      <table className="print-table w-full border-collapse border border-gray-300 text-xs">
+        <thead>
+          <tr className="bg-gray-100 border-b border-gray-300">
+            <th className="p-2 border-r border-gray-300 text-left font-semibold text-gray-700">Trainee</th>
+            <th className="p-2 border-r border-gray-300 text-left font-semibold text-gray-700">Program</th>
+            <th className="p-2 border-r border-gray-300 text-right font-semibold text-gray-700">Present</th>
+            <th className="p-2 border-r border-gray-300 text-right font-semibold text-gray-700">Late</th>
+            <th className="p-2 border-r border-gray-300 text-right font-semibold text-gray-700">Excused</th>
+            <th className="p-2 border-r border-gray-300 text-right font-semibold text-gray-700">Absent</th>
+            <th className="p-2 border-r border-gray-300 text-right font-semibold text-gray-700">Unrec.</th>
+            <th className="p-2 text-right font-semibold text-gray-700">Rate</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.length === 0 ? (
+            <tr>
+              <td colSpan={8} className="p-3 text-center text-gray-500 border border-gray-300">
+                No trainee attendance records for selected period
+              </td>
+            </tr>
+          ) : (
+            rows.map((row) => (
+              <tr key={`${row.traineeId}-${row.programId}`} className="border-b border-gray-200 odd:bg-white even:bg-gray-50/50">
+                <td className="p-2 border-r border-gray-300 text-gray-800">{row.traineeName}</td>
+                <td className="p-2 border-r border-gray-300 text-gray-800">{row.programName}</td>
+                <td className="p-2 border-r border-gray-300 text-right font-medium text-gray-900 tabular-nums">{formatPrintValue(row.present)}</td>
+                <td className="p-2 border-r border-gray-300 text-right font-medium text-gray-900 tabular-nums">{formatPrintValue(row.late)}</td>
+                <td className="p-2 border-r border-gray-300 text-right font-medium text-gray-900 tabular-nums">{formatPrintValue(row.excused)}</td>
+                <td className="p-2 border-r border-gray-300 text-right font-medium text-gray-900 tabular-nums">{formatPrintValue(row.absent)}</td>
+                <td className="p-2 border-r border-gray-300 text-right font-medium text-gray-900 tabular-nums">{formatPrintValue(row.unrecorded)}</td>
+                <td className="p-2 text-right font-bold text-gray-900 tabular-nums">{formatPrintRate(row.attendanceRate)}</td>
+              </tr>
+            ))
+          )}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+/**
  * PrintSignatures Sub-component
  * Renders official LGU / BMDC signature blocks (Prepared By, Verified By, Approved By)
  */
@@ -556,31 +723,56 @@ export default function PrintableReport(props: PrintableReportProps) {
     reportType,
     generatedAt,
     summaryStats,
-    activityData,
-    categoryData,
-    programData,
+    activityData = [],
+    categoryData = [],
+    programData = [],
+    attendanceReport,
     employmentData,
+    printSection,
+    filterSummary,
     generatedBy,
     roleFlags,
   } = props;
 
-  // When roleFlags is provided from ReportsPage, filter sections by role & reportType.
-  // When roleFlags is omitted (e.g. unit tests), render all core sections for backward compatibility.
+  // When printSection is provided, print only that specific report function.
+  // Otherwise, preserve full-report role & reportType filtering (and test backward compatibility).
   const hasRoleFiltering = Boolean(roleFlags);
-  const showActivity = !hasRoleFiltering || (
-    !roleFlags?.isTrainingStaff && (reportType === 'all' || reportType === 'lendings')
-  );
-  const showCategories = !hasRoleFiltering || (
-    !roleFlags?.isTrainingStaff && (reportType === 'all' || reportType === 'items')
-  );
-  const showPrograms = !hasRoleFiltering || (
-    !roleFlags?.isInventoryStaff && (reportType === 'all' || reportType === 'trainees')
-  );
-  const showEmployment = Boolean(
-    employmentData &&
-    employmentData.length > 0 &&
-    (!hasRoleFiltering || (roleFlags?.isLocalAdmin && (reportType === 'all' || reportType === 'trainees')))
-  );
+  const isAttendanceOnly = reportType === 'attendance';
+  const isScoped = Boolean(printSection);
+
+  const showSummaryStats = isScoped
+    ? printSection === 'activity' && Boolean(summaryStats)
+    : !isAttendanceOnly && Boolean(summaryStats);
+  const showActivity = isScoped
+    ? printSection === 'activity'
+    : !isAttendanceOnly && (!hasRoleFiltering || (
+        !roleFlags?.isTrainingStaff && (reportType === 'all' || reportType === 'lendings')
+      ));
+  const showCategories = isScoped
+    ? printSection === 'categories'
+    : !isAttendanceOnly && (!hasRoleFiltering || (
+        !roleFlags?.isTrainingStaff && (reportType === 'all' || reportType === 'items')
+      ));
+  const showPrograms = isScoped
+    ? printSection === 'programs'
+    : !isAttendanceOnly && (!hasRoleFiltering || (
+        !roleFlags?.isInventoryStaff && (reportType === 'all' || reportType === 'trainees')
+      ));
+  const showAttendance = isScoped
+    ? printSection === 'attendance' && Boolean(attendanceReport)
+    : Boolean(
+        attendanceReport &&
+        (reportType === 'all' || reportType === 'attendance') &&
+        !roleFlags?.isInventoryStaff
+      );
+  const showEmployment = isScoped
+    ? printSection === 'employment' && Boolean(employmentData && employmentData.length > 0)
+    : Boolean(
+        !isAttendanceOnly &&
+        employmentData &&
+        employmentData.length > 0 &&
+        (!hasRoleFiltering || (roleFlags?.isLocalAdmin && (reportType === 'all' || reportType === 'trainees')))
+      );
 
   return (
     <div className="print-container printable-report-container">
@@ -591,16 +783,25 @@ export default function PrintableReport(props: PrintableReportProps) {
         dateTo={dateTo}
         reportType={reportType}
         generatedAt={generatedAt}
+        filterSummary={filterSummary}
         generatedBy={generatedBy}
       />
       
-      <SummaryStatsTable stats={summaryStats} />
+      {showSummaryStats && summaryStats && <SummaryStatsTable stats={summaryStats} />}
       
       {showActivity && <ActivityTrendTable data={activityData} />}
       
       {showCategories && <CategoryDistributionTable data={categoryData} />}
       
       {showPrograms && <ProgramEnrollmentTable data={programData} />}
+
+      {showAttendance && attendanceReport && (
+        <>
+          <AttendanceSummaryTable report={attendanceReport} />
+          <AttendanceByProgramTable report={attendanceReport} />
+          <AttendanceByTraineeTable report={attendanceReport} />
+        </>
+      )}
 
       {showEmployment && employmentData && <EmploymentStatusPrintTable data={employmentData} />}
 

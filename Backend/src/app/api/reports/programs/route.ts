@@ -34,22 +34,26 @@ const { searchParams } = new URL(request.url);
   }
 
   const statusFilter = searchParams.get('status') || undefined;
-  const targetTenantId = isSuperAdmin  ? (searchParams.get('tenant_id') || tenantId)  : tenantId;
+  const programIdFilter = searchParams.get('program_id') || searchParams.get('program') || undefined;
+  const targetTenantId = isSuperAdmin ? (searchParams.get('tenant_id') || tenantId) : tenantId;
+
   let programsQuery = supabaseAdmin
     .from('programs')
     .select('id, name, status, max_trainees, enrollment_limit, start_date, end_date, created_at')
     .eq('tenant_id', targetTenantId)
     .is('deleted_at', null);
   if (statusFilter) programsQuery = programsQuery.eq('status', statusFilter);
+  if (programIdFilter) programsQuery = programsQuery.eq('id', programIdFilter);
 
   const { data: programs, error: programsError } = await programsQuery.order('start_date', { ascending: false });
   if (programsError) throw programsError;
 
   const programRows = programs || [];
   const programIds = programRows.map((program) => program.id);
-  
+
   // Query all active/completed enrollments for these programs so counts & rosters match ProgramsPage
-  let enrollmentRows: Array<{ program_id: string; trainee_id: string; status: string; enrollment_date: string }> = [];
+  // (do not filter enrollment_date by startDate/endDate, which would hide enrolled trainees from prior months)
+  let rawEnrollmentRows: Array<{ program_id: string; trainee_id: string; status: string; enrollment_date: string }> = [];
   if (programIds.length > 0) {
     const enrollmentBatches = await Promise.all(
       chunkIds(programIds, 150).map((programChunk) =>
@@ -57,15 +61,16 @@ const { searchParams } = new URL(request.url);
           supabaseAdmin
             .from('enrollments')
             .select('program_id, trainee_id, status, enrollment_date')
+            .eq('tenant_id', targetTenantId)
             .in('program_id', programChunk)
             .in('status', ['enrolled', 'active', 'completed'])
         )
       )
     );
-    enrollmentRows = enrollmentBatches.flat();
+    rawEnrollmentRows = enrollmentBatches.flat();
   }
 
-  const traineeIds = [...new Set(enrollmentRows.map((enrollment) => enrollment.trainee_id).filter(Boolean))];
+  const traineeIds = [...new Set(rawEnrollmentRows.map((enrollment) => enrollment.trainee_id).filter(Boolean))];
   const traineesById = new Map<string, string>();
   if (traineeIds.length > 0) {
     // Chunk `.in()` to avoid PostgREST URL length overflow (UND_ERR_HEADERS_OVERFLOW) with 500+ trainees
@@ -74,7 +79,8 @@ const { searchParams } = new URL(request.url);
         const { data: trainees, error: traineesError } = await supabaseAdmin
           .from('trainees')
           .select('id, first_name, last_name, email')
-          .in('id', idChunk);
+          .in('id', idChunk)
+          .is('deleted_at', null);
         if (traineesError) throw traineesError;
         return trainees || [];
       })
@@ -85,6 +91,11 @@ const { searchParams } = new URL(request.url);
       traineesById.set(trainee.id, name || trainee.email || 'Unnamed trainee');
     }
   }
+
+  // Only count/list enrollments belonging to non-deleted trainees
+  const enrollmentRows = rawEnrollmentRows.filter((enrollment) =>
+    traineesById.has(enrollment.trainee_id)
+  );
 
   const enrolledByProgram: Record<string, number> = {};
   const completedByProgram: Record<string, number> = {};

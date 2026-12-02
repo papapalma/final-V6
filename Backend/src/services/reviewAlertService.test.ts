@@ -79,6 +79,7 @@ function makeChain(result: { data?: any; error?: any }) {
     eq: jest.fn(() => chain),
     is: jest.fn(() => chain),
     not: jest.fn(() => chain),
+    or: jest.fn(() => chain),
     gte: jest.fn(() => chain),
     order: jest.fn(() => chain),
     limit: jest.fn(() => chain),
@@ -274,6 +275,7 @@ describe('reviewAlertService aggregation & resolution', () => {
     expect(summary.ocr_by_requirement_def).toEqual({ 'def-birth': 1 });
     expect(summary.items).toHaveLength(2);
     expect(attChain.eq).toHaveBeenCalledWith('tenant_id', 't-1');
+    expect(attChain.or).toHaveBeenCalledWith('cv_verification.not.is.null,device_info->_cv_advisory.not.is.null');
   });
 
   test('resolveCvReviewAlert persists staff_review and emits review_resolved', async () => {

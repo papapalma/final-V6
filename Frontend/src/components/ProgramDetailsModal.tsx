@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter,
@@ -10,7 +10,7 @@ import { NotificationBadge, formatBadgeAriaLabel } from './ui/notification-badge
 import { useReviewAlerts } from '../contexts/ReviewAlertsContext';
 import {
   GraduationCap, Calendar, Clock, Award, User, BarChart3, Share2, Check, Copy, Loader,
-  CalendarDays, ExternalLink, Trash2, X, Users,
+  CalendarDays, ExternalLink, Trash2, X, Users, Download, ChevronDown, FileText, FileSpreadsheet, FileDown,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import type { Program } from '../utils/programHelpers';
@@ -18,6 +18,11 @@ import sessionService, { ProgramSession } from '../services/sessionService';
 import attendanceService, { AttendanceStats } from '../services/attendanceService';
 import enrollmentService, { type Enrollment } from '../services/enrollmentService';
 import programSharingService from '../services/programSharingService';
+import { generateProgramEnrollmentsPDF } from '../utils/pdfGenerator';
+import {
+  exportProgramEnrollmentsToExcel,
+  exportProgramEnrollmentsToCSV,
+} from '../utils/excelExport';
 import api from '../services/api';
 
 interface ProgramDetailsModalProps {
@@ -51,6 +56,43 @@ export default function ProgramDetailsModal({
   const [attendanceModalOpen, setAttendanceModalOpen] = useState(false);
   const [registrationsModalOpen, setRegistrationsModalOpen] = useState(false);
   const [enrollmentsModalOpen, setEnrollmentsModalOpen] = useState(false);
+  const [enrollmentsDownloadOpen, setEnrollmentsDownloadOpen] = useState(false);
+  const enrollmentsDownloadRef = useRef<HTMLDivElement | null>(null);
+  const enrollmentsDownloadTriggerRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    if (!enrollmentsModalOpen) {
+      setEnrollmentsDownloadOpen(false);
+    }
+  }, [enrollmentsModalOpen]);
+
+  useEffect(() => {
+    if (!enrollmentsDownloadOpen) return;
+
+    const handlePointerDown = (event: MouseEvent) => {
+      if (
+        enrollmentsDownloadRef.current &&
+        !enrollmentsDownloadRef.current.contains(event.target as Node)
+      ) {
+        setEnrollmentsDownloadOpen(false);
+      }
+    };
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.stopPropagation();
+        setEnrollmentsDownloadOpen(false);
+        enrollmentsDownloadTriggerRef.current?.focus();
+      }
+    };
+
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown, true);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown, true);
+    };
+  }, [enrollmentsDownloadOpen]);
 
   // Delete state
   const [sessionToDelete, setSessionToDelete] = useState<ProgramSession | null>(null);
@@ -846,14 +888,120 @@ export default function ProgramDetailsModal({
       {/* ── Enrollments Sub-Modal ── */}
       <Dialog open={enrollmentsModalOpen} onOpenChange={setEnrollmentsModalOpen}>
         <DialogContent className="max-w-2xl max-h-[85vh] flex flex-col">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              <Users className="size-5 text-blue-600 dark:text-blue-400" />
-              Enrolled Trainees
-            </DialogTitle>
-            <DialogDescription>
-              {program.name} — {enrollments.length} trainee{enrollments.length !== 1 ? 's' : ''} enrolled
-            </DialogDescription>
+          <DialogHeader className="pr-8">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="min-w-0 space-y-1 text-left">
+                <DialogTitle className="flex items-center gap-2">
+                  <Users className="size-5 text-blue-600 dark:text-blue-400 shrink-0" />
+                  <span>Enrolled Trainees</span>
+                </DialogTitle>
+                <DialogDescription>
+                  {program.name} — {enrollments.length} trainee{enrollments.length !== 1 ? 's' : ''} enrolled
+                </DialogDescription>
+              </div>
+
+              <div ref={enrollmentsDownloadRef} className="relative shrink-0">
+                <Button
+                  ref={enrollmentsDownloadTriggerRef}
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={dataLoading || enrollments.length === 0}
+                  aria-label="Download enrolled trainees"
+                  aria-haspopup="menu"
+                  aria-expanded={enrollmentsDownloadOpen}
+                  onClick={() => setEnrollmentsDownloadOpen((prev) => !prev)}
+                  className="report-action-btn h-9 gap-1.5 py-2 px-3.5 text-xs font-medium"
+                >
+                  <Download className="size-3.5 text-primary" />
+                  <span>Download</span>
+                  <ChevronDown
+                    className={`size-3.5 opacity-60 transition-transform duration-150 ${
+                      enrollmentsDownloadOpen ? 'rotate-180' : ''
+                    }`}
+                  />
+                </Button>
+
+                {enrollmentsDownloadOpen && (
+                  <div
+                    role="menu"
+                    aria-label="Download enrolled trainees formats"
+                    className="absolute right-0 top-full z-50 mt-1.5 w-60 origin-top-right rounded-xl border border-border bg-popover/95 p-1.5 text-popover-foreground shadow-lg backdrop-blur-md supports-[backdrop-filter]:bg-popover/90 [@media(prefers-reduced-transparency:reduce)]:bg-popover [@media(prefers-reduced-transparency:reduce)]:backdrop-blur-none"
+                  >
+                    <div className="px-2.5 py-1.5 text-xs font-medium text-muted-foreground">
+                      Export Roster ({enrollments.length})
+                    </div>
+                    <div className="my-1 h-px bg-border" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="flex w-full items-center gap-2.5 rounded-lg py-2 px-2.5 text-left transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:bg-accent focus-visible:outline-none"
+                      onClick={() => {
+                        setEnrollmentsDownloadOpen(false);
+                        try {
+                          generateProgramEnrollmentsPDF(program, enrollments);
+                          toast.success('Enrolled trainees PDF downloaded');
+                        } catch (err: unknown) {
+                          toast.error(err instanceof Error ? err.message : 'Failed to export PDF');
+                        }
+                      }}
+                    >
+                      <FileText className="size-4 text-blue-600 dark:text-blue-400 shrink-0" />
+                      <div className="min-w-0">
+                        <p className="text-sm font-medium leading-snug">Export PDF</p>
+                        <p className="text-xs text-muted-foreground leading-tight">
+                          Branded roster with program summary
+                        </p>
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="flex w-full items-center gap-2.5 rounded-lg py-2 px-2.5 text-left transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:bg-accent focus-visible:outline-none"
+                      onClick={() => {
+                        setEnrollmentsDownloadOpen(false);
+                        try {
+                          exportProgramEnrollmentsToExcel(program, enrollments);
+                          toast.success('Enrolled trainees Excel downloaded');
+                        } catch (err: unknown) {
+                          toast.error(err instanceof Error ? err.message : 'Failed to export Excel');
+                        }
+                      }}
+                    >
+                      <FileSpreadsheet className="size-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                      <div className="min-w-0">
+                        <p className="text-sm font-medium leading-snug">Export Excel (.xlsx)</p>
+                        <p className="text-xs text-muted-foreground leading-tight">
+                          Summary + full trainee details
+                        </p>
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="flex w-full items-center gap-2.5 rounded-lg py-2 px-2.5 text-left transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:bg-accent focus-visible:outline-none"
+                      onClick={() => {
+                        setEnrollmentsDownloadOpen(false);
+                        try {
+                          exportProgramEnrollmentsToCSV(program, enrollments);
+                          toast.success('Enrolled trainees CSV downloaded');
+                        } catch (err: unknown) {
+                          toast.error(err instanceof Error ? err.message : 'Failed to export CSV');
+                        }
+                      }}
+                    >
+                      <FileDown className="size-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                      <div className="min-w-0">
+                        <p className="text-sm font-medium leading-snug">Export CSV (.csv)</p>
+                        <p className="text-xs text-muted-foreground leading-tight">
+                          Spreadsheet-compatible UTF-8 CSV
+                        </p>
+                      </div>
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
           </DialogHeader>
 
           <div className="flex-1 overflow-y-auto min-h-0 space-y-2 py-2">

@@ -258,6 +258,7 @@ export async function getReviewAlertsSummary(
           program:programs(id, name, deleted_at)
         )
       `)
+      .or('cv_verification.not.is.null,device_info->_cv_advisory.not.is.null')
       .gte('updated_at', cutoffIso)
       .order('updated_at', { ascending: false })
       .limit(500);
@@ -286,6 +287,7 @@ export async function getReviewAlertsSummary(
             program:programs(id, name, deleted_at)
           )
         `)
+        .not('device_info->_cv_advisory', 'is', null)
         .gte('updated_at', cutoffIso)
         .order('updated_at', { ascending: false })
         .limit(500);

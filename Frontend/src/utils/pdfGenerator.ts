@@ -1,6 +1,12 @@
 import { jsPDF } from 'jspdf';
 import 'jspdf-autotable';
 import { getCachedBranding, getCachedLogoDataUrl, getBrandInitials } from '../contexts/BrandingContext';
+import type { AttendanceReport } from '../services/reportService';
+import type { Enrollment } from '../services/enrollmentService';
+import {
+  formatProgramEnrollmentRows,
+  type ProgramEnrollmentExportProgram,
+} from './excelExport';
 
 function tryAddBrandLogo(pdf: jsPDF, x: number, y: number, width: number, height: number): boolean {
   const logoDataUrl = getCachedLogoDataUrl();
@@ -763,5 +769,487 @@ export function generateLendingsPDF(lendings: LendingData[], title: string = 'Le
   
   // Save
   const fileName = `BMDC_Lendings_Report_${new Date().toISOString().split('T')[0]}.pdf`;
+  pdf.save(fileName);
+}
+
+// ============ ATTENDANCE PDF ============
+
+export interface AttendancePDFOptions {
+  title?: string;
+  programName?: string;
+  dateFrom?: string;
+  dateTo?: string;
+}
+
+interface JsPDFWithAutoTable extends jsPDF {
+  autoTable: (options: Record<string, unknown>) => jsPDF;
+  lastAutoTable?: { finalY: number };
+}
+
+function sanitizeFileSlug(value: string): string {
+  return value
+    .trim()
+    .replace(/[^a-zA-Z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 40);
+}
+
+function formatRate(value: number | undefined): string {
+  const numeric = typeof value === 'number' && Number.isFinite(value) ? value : 0;
+  return `${numeric.toFixed(1)}%`;
+}
+
+export function generateAttendancePDF(
+  report: AttendanceReport,
+  options?: AttendancePDFOptions
+) {
+  const pdf = new jsPDF('p', 'mm', 'a4') as JsPDFWithAutoTable;
+  const pageWidth = pdf.internal.pageSize.getWidth();
+  const pageHeight = pdf.internal.pageSize.getHeight();
+  const branding = getCachedBranding();
+  const shortBrand = getBrandInitials(branding.companyName);
+  const title = options?.title || 'Attendance Report';
+
+  const dateFrom = options?.dateFrom || report.filters?.startDate;
+  const dateTo = options?.dateTo || report.filters?.endDate;
+  const dateRangeLabel =
+    dateFrom && dateTo
+      ? `${dateFrom} to ${dateTo}`
+      : dateFrom
+        ? `From ${dateFrom}`
+        : dateTo
+          ? `Up to ${dateTo}`
+          : 'All Dates';
+  const programLabel =
+    options?.programName ||
+    (report.byProgram.length === 1 ? report.byProgram[0].programName : 'All Programs');
+
+  // Branded Blue Header (matching generateLendingsPDF)
+  pdf.setFillColor(37, 99, 235);
+  pdf.rect(0, 0, pageWidth, 35, 'F');
+  tryAddBrandLogo(pdf, 14, 6.5, 22, 22);
+
+  pdf.setTextColor(255, 255, 255);
+  pdf.setFontSize(20);
+  pdf.setFont('helvetica', 'bold');
+  pdf.text(shortBrand, pageWidth / 2, 15, { align: 'center' });
+
+  pdf.setFontSize(10);
+  pdf.setFont('helvetica', 'normal');
+  pdf.text(branding.companyName, pageWidth / 2, 22, { align: 'center' });
+  pdf.text(title, pageWidth / 2, 28, { align: 'center' });
+
+  pdf.setFontSize(8);
+  pdf.text(
+    `Generated: ${new Date().toLocaleDateString('en-PH', {
+      year: 'numeric',
+      month: 'long',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    })}`,
+    pageWidth / 2,
+    33,
+    { align: 'center' }
+  );
+
+  // Metadata Strip
+  pdf.setFillColor(248, 250, 252);
+  pdf.rect(10, 39, pageWidth - 20, 12, 'F');
+  pdf.setDrawColor(226, 232, 240);
+  pdf.rect(10, 39, pageWidth - 20, 12);
+  pdf.setTextColor(15, 23, 42);
+  pdf.setFontSize(8.5);
+  pdf.setFont('helvetica', 'bold');
+  pdf.text('Program:', 14, 44.5);
+  pdf.setFont('helvetica', 'normal');
+  pdf.text(programLabel, 31, 44.5);
+
+  pdf.setFont('helvetica', 'bold');
+  pdf.text('Period:', 14, 49);
+  pdf.setFont('helvetica', 'normal');
+  pdf.text(dateRangeLabel, 31, 49);
+
+  const summary = report.summary;
+  const unrecorded =
+    typeof summary.unrecorded === 'number'
+      ? summary.unrecorded
+      : Math.max(0, summary.totalExpectedRecords - summary.totalRecordedRecords);
+
+  const ensureSectionSpace = (currentY: number, neededHeight: number): number => {
+    if (currentY + neededHeight > pageHeight - 20) {
+      pdf.addPage();
+      return 16;
+    }
+    return currentY;
+  };
+
+  const drawSectionHeading = (heading: string, y: number): number => {
+    const startY = ensureSectionSpace(y, 24);
+    pdf.setTextColor(15, 23, 42);
+    pdf.setFont('helvetica', 'bold');
+    pdf.setFontSize(10);
+    pdf.text(heading, 10, startY);
+    return startY + 3;
+  };
+
+  // 1. KPI Summary Table
+  let cursorY = drawSectionHeading('Attendance Summary', 58);
+  pdf.autoTable({
+    startY: cursorY,
+    head: [['Metric', 'Value', 'Metric', 'Value']],
+    body: [
+      ['Attendance Rate', formatRate(summary.attendanceRate), 'Record Coverage', formatRate(summary.recordCoverageRate)],
+      ['Active Sessions', `${summary.activeSessions} / ${summary.totalSessions}`, 'Excluded Sessions', String(summary.excludedSessions)],
+      ['Present', String(summary.present), 'Late', String(summary.late)],
+      ['Excused', String(summary.excused), 'Absent', String(summary.absent)],
+      ['Expected Records', String(summary.totalExpectedRecords), 'Unrecorded', String(unrecorded)],
+    ],
+    theme: 'grid',
+    headStyles: {
+      fillColor: [25, 118, 210],
+      textColor: [255, 255, 255],
+      fontStyle: 'bold',
+      fontSize: 8.5,
+    },
+    bodyStyles: {
+      fontSize: 8,
+      textColor: [15, 23, 42],
+    },
+    alternateRowStyles: {
+      fillColor: [248, 250, 252],
+    },
+    columnStyles: {
+      0: { fontStyle: 'bold', cellWidth: 48 },
+      1: { halign: 'right', cellWidth: 47 },
+      2: { fontStyle: 'bold', cellWidth: 48 },
+      3: { halign: 'right', cellWidth: 47 },
+    },
+    margin: { left: 10, right: 10, bottom: 18 },
+  });
+
+  cursorY = (pdf.lastAutoTable?.finalY ?? cursorY + 35) + 8;
+
+  // 2. By Program Table (only when > 1 program)
+  if (report.byProgram.length > 1) {
+    cursorY = drawSectionHeading('Attendance by Program', cursorY);
+    pdf.autoTable({
+      startY: cursorY,
+      head: [['#', 'Program', 'Sessions', 'Present', 'Late', 'Excused', 'Absent', 'Rate']],
+      body: report.byProgram.map((row, index) => [
+        index + 1,
+        row.programName,
+        row.sessions,
+        row.present,
+        row.late,
+        row.excused,
+        row.absent,
+        formatRate(row.attendanceRate),
+      ]),
+      theme: 'grid',
+      headStyles: {
+        fillColor: [25, 118, 210],
+        textColor: [255, 255, 255],
+        fontStyle: 'bold',
+        fontSize: 8.5,
+      },
+      bodyStyles: {
+        fontSize: 8,
+        textColor: [15, 23, 42],
+      },
+      alternateRowStyles: {
+        fillColor: [245, 245, 245],
+      },
+      columnStyles: {
+        0: { cellWidth: 10, halign: 'center' },
+        1: { cellWidth: 66 },
+        2: { cellWidth: 18, halign: 'right' },
+        3: { cellWidth: 19, halign: 'right' },
+        4: { cellWidth: 17, halign: 'right' },
+        5: { cellWidth: 20, halign: 'right' },
+        6: { cellWidth: 19, halign: 'right' },
+        7: { cellWidth: 21, halign: 'right', fontStyle: 'bold' },
+      },
+      margin: { left: 10, right: 10, bottom: 18 },
+    });
+    cursorY = (pdf.lastAutoTable?.finalY ?? cursorY + 30) + 8;
+  }
+
+  // 3. By Trainee Table
+  const byTrainee = report.byTrainee ?? [];
+  cursorY = drawSectionHeading('Attendance by Trainee', cursorY);
+  const traineeBody =
+    byTrainee.length > 0
+      ? byTrainee.map((row, index) => [
+          index + 1,
+          row.traineeName,
+          row.programName,
+          row.present,
+          row.late,
+          row.excused,
+          row.absent,
+          row.unrecorded,
+          formatRate(row.attendanceRate),
+        ])
+      : [['-', 'No trainee attendance records for selected period', '', '', '', '', '', '', '']];
+
+  pdf.autoTable({
+    startY: cursorY,
+    head: [['#', 'Trainee', 'Program', 'Present', 'Late', 'Excused', 'Absent', 'Unrec.', 'Rate']],
+    body: traineeBody,
+    theme: 'grid',
+    headStyles: {
+      fillColor: [25, 118, 210],
+      textColor: [255, 255, 255],
+      fontStyle: 'bold',
+      fontSize: 8,
+    },
+    bodyStyles: {
+      fontSize: 7.5,
+      textColor: [15, 23, 42],
+    },
+    alternateRowStyles: {
+      fillColor: [245, 245, 245],
+    },
+    columnStyles: {
+      0: { cellWidth: 9, halign: 'center' },
+      1: { cellWidth: 43 },
+      2: { cellWidth: 40 },
+      3: { cellWidth: 16, halign: 'right' },
+      4: { cellWidth: 14, halign: 'right' },
+      5: { cellWidth: 17, halign: 'right' },
+      6: { cellWidth: 15, halign: 'right' },
+      7: { cellWidth: 16, halign: 'right' },
+      8: { cellWidth: 20, halign: 'right', fontStyle: 'bold' },
+    },
+    margin: { left: 10, right: 10, bottom: 18 },
+  });
+  cursorY = (pdf.lastAutoTable?.finalY ?? cursorY + 30) + 8;
+
+  // 4. By Session Table
+  const bySession = report.bySession ?? [];
+  cursorY = drawSectionHeading('Attendance by Session', cursorY);
+  const sessionBody =
+    bySession.length > 0
+      ? bySession.map((row, index) => [
+          index + 1,
+          row.sessionDate,
+          row.title,
+          row.programName,
+          row.present,
+          row.late,
+          row.absent,
+          formatRate(row.attendanceRate),
+        ])
+      : [['-', 'No session attendance records for selected period', '', '', '', '', '', '']];
+
+  pdf.autoTable({
+    startY: cursorY,
+    head: [['#', 'Date', 'Session', 'Program', 'Present', 'Late', 'Absent', 'Rate']],
+    body: sessionBody,
+    theme: 'grid',
+    headStyles: {
+      fillColor: [25, 118, 210],
+      textColor: [255, 255, 255],
+      fontStyle: 'bold',
+      fontSize: 8,
+    },
+    bodyStyles: {
+      fontSize: 7.5,
+      textColor: [15, 23, 42],
+    },
+    alternateRowStyles: {
+      fillColor: [245, 245, 245],
+    },
+    columnStyles: {
+      0: { cellWidth: 9, halign: 'center' },
+      1: { cellWidth: 22 },
+      2: { cellWidth: 46 },
+      3: { cellWidth: 45 },
+      4: { cellWidth: 16, halign: 'right' },
+      5: { cellWidth: 15, halign: 'right' },
+      6: { cellWidth: 17, halign: 'right' },
+      7: { cellWidth: 20, halign: 'right', fontStyle: 'bold' },
+    },
+    margin: { left: 10, right: 10, bottom: 18 },
+  });
+
+  // Page-numbered footer across all pages
+  const totalPages = pdf.getNumberOfPages();
+  for (let pageNumber = 1; pageNumber <= totalPages; pageNumber++) {
+    pdf.setPage(pageNumber);
+    pdf.setFontSize(8);
+    pdf.setFont('helvetica', 'normal');
+    pdf.setTextColor(128, 128, 128);
+    pdf.text(
+      `${branding.companyName}  •  Page ${pageNumber} of ${totalPages}`,
+      pageWidth / 2,
+      pageHeight - 10,
+      { align: 'center' }
+    );
+  }
+
+  const programSlug = options?.programName ? `${sanitizeFileSlug(options.programName)}_` : '';
+  const fileName = `BMDC_Attendance_${programSlug}${new Date().toISOString().split('T')[0]}.pdf`;
+  pdf.save(fileName);
+}
+
+/**
+ * Generate a branded landscape A4 PDF of a program's Enrolled Trainees roster
+ * including Program Summary metadata and extended trainee fields.
+ */
+export function generateProgramEnrollmentsPDF(
+  program: ProgramEnrollmentExportProgram,
+  enrollments: Enrollment[]
+): void {
+  if (!enrollments || enrollments.length === 0) {
+    throw new Error('No enrolled trainees to export.');
+  }
+
+  const pdf = new jsPDF('l', 'mm', 'a4') as JsPDFWithAutoTable;
+  const pageWidth = pdf.internal.pageSize.getWidth();
+  const pageHeight = pdf.internal.pageSize.getHeight();
+  const branding = getCachedBranding();
+  const shortBrand = getBrandInitials(branding.companyName);
+
+  // Branded header banner
+  pdf.setFillColor(37, 99, 235);
+  pdf.rect(0, 0, pageWidth, 34, 'F');
+  tryAddBrandLogo(pdf, 12, 6, 22, 22);
+
+  pdf.setTextColor(255, 255, 255);
+  pdf.setFont('helvetica', 'bold');
+  pdf.setFontSize(17);
+  pdf.text(shortBrand, pageWidth / 2, 12, { align: 'center' });
+
+  pdf.setFont('helvetica', 'normal');
+  pdf.setFontSize(9.5);
+  pdf.text(branding.companyName, pageWidth / 2, 18.5, { align: 'center' });
+
+  pdf.setFont('helvetica', 'bold');
+  pdf.setFontSize(11);
+  pdf.text(`${program.name} — Enrolled Trainees Roster`, pageWidth / 2, 25, { align: 'center' });
+
+  pdf.setFont('helvetica', 'normal');
+  pdf.setFontSize(8);
+  pdf.text(
+    `Generated: ${new Date().toLocaleDateString('en-PH', {
+      year: 'numeric',
+      month: 'long',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    })}`,
+    pageWidth / 2,
+    30.5,
+    { align: 'center' }
+  );
+
+  const capacity = program.enrollment_limit ?? program.max_trainees;
+  const enrolledLabel = capacity
+    ? `${enrollments.length} / ${capacity} trainees`
+    : `${enrollments.length} trainees`;
+
+  const formatDate = (value?: string) => {
+    if (!value) return 'N/A';
+    const parsed = new Date(value.includes('T') ? value : `${value}T00:00:00`);
+    if (Number.isNaN(parsed.getTime())) return value;
+    return parsed.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+  };
+
+  // Program Summary Table
+  pdf.autoTable({
+    startY: 39,
+    head: [['Program Details', '', 'Schedule & Capacity', '']],
+    body: [
+      ['Program Name', program.name || 'N/A', 'Start Date', formatDate(program.startDate)],
+      ['Instructor', program.instructor?.trim() || 'TBA', 'End Date', formatDate(program.endDate)],
+      ['Duration / Level', `${program.duration || 'N/A'} • ${program.level?.trim() || 'All Levels'}`, 'Type of Funding', program.type_of_funding || 'N/A'],
+      ['Status', (program.status || 'active').toUpperCase(), 'Enrolled Capacity', enrolledLabel],
+    ],
+    theme: 'grid',
+    headStyles: {
+      fillColor: [25, 118, 210],
+      textColor: [255, 255, 255],
+      fontStyle: 'bold',
+      fontSize: 8.5,
+    },
+    bodyStyles: {
+      fontSize: 8,
+      textColor: [15, 23, 42],
+    },
+    columnStyles: {
+      0: { fontStyle: 'bold', cellWidth: 38, fillColor: [248, 250, 252] },
+      1: { cellWidth: 100 },
+      2: { fontStyle: 'bold', cellWidth: 38, fillColor: [248, 250, 252] },
+      3: { cellWidth: 101 },
+    },
+    margin: { left: 10, right: 10, bottom: 16 },
+  });
+
+  const rosterStartY = (pdf.lastAutoTable?.finalY ?? 76) + 7;
+
+  pdf.setTextColor(15, 23, 42);
+  pdf.setFont('helvetica', 'bold');
+  pdf.setFontSize(10.5);
+  pdf.text(`Enrolled Trainees (${enrollments.length})`, 10, rosterStartY);
+
+  const rosterRows = formatProgramEnrollmentRows(enrollments);
+  pdf.autoTable({
+    startY: rosterStartY + 3,
+    head: [['#', 'Full Name', 'Gender', 'Contact Number', 'Email Address', 'Address', 'Enrolled', 'Status']],
+    body: rosterRows.map((row) => [
+      row.index,
+      row.fullName,
+      row.gender,
+      row.contactNumber,
+      row.email,
+      row.address,
+      row.enrollmentDate,
+      row.status.toUpperCase(),
+    ]),
+    theme: 'grid',
+    headStyles: {
+      fillColor: [25, 118, 210],
+      textColor: [255, 255, 255],
+      fontStyle: 'bold',
+      fontSize: 8.5,
+    },
+    bodyStyles: {
+      fontSize: 7.8,
+      textColor: [15, 23, 42],
+    },
+    alternateRowStyles: {
+      fillColor: [245, 245, 245],
+    },
+    columnStyles: {
+      0: { cellWidth: 9, halign: 'center' },
+      1: { cellWidth: 46, fontStyle: 'bold' },
+      2: { cellWidth: 16, halign: 'center' },
+      3: { cellWidth: 30 },
+      4: { cellWidth: 48 },
+      5: { cellWidth: 80 },
+      6: { cellWidth: 26, halign: 'center' },
+      7: { cellWidth: 22, halign: 'center' },
+    },
+    margin: { left: 10, right: 10, bottom: 16 },
+  });
+
+  const totalPages = pdf.getNumberOfPages();
+  for (let pageNumber = 1; pageNumber <= totalPages; pageNumber++) {
+    pdf.setPage(pageNumber);
+    pdf.setFontSize(8);
+    pdf.setFont('helvetica', 'normal');
+    pdf.setTextColor(128, 128, 128);
+    pdf.text(
+      `${branding.companyName}  •  ${program.name}  •  Page ${pageNumber} of ${totalPages}`,
+      pageWidth / 2,
+      pageHeight - 8,
+      { align: 'center' }
+    );
+  }
+
+  const slug = sanitizeFileSlug(program.name || 'Program');
+  const fileName = `${slug}_Enrolled_Trainees_${new Date().toISOString().split('T')[0]}.pdf`;
   pdf.save(fileName);
 }

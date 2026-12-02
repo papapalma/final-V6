@@ -51,8 +51,9 @@ const { searchParams } = new URL(request.url);
     ? searchParams.get('tenant_id') || tenantId
     : tenantId;
 
-  // Query enrollments (not trainees) because that's where enrollment_date and program data live
-  // in the normalized schema
+  // Query all active/completed enrollments for the tenant/program (do not restrict enrollment_date
+  // to the report's activity date range, which would strip current program assignments from trainees
+  // who enrolled prior to the selected period).
   const buildEnrollmentsQuery = () => {
     let query = supabaseAdmin
       .from('enrollments')
@@ -60,7 +61,11 @@ const { searchParams } = new URL(request.url);
       .eq('tenant_id', targetTenantId);
 
     if (programId) query = query.eq('program_id', programId);
-    if (status) query = query.eq('status', status);
+    if (status) {
+      query = query.eq('status', status);
+    } else {
+      query = query.in('status', ['enrolled', 'active', 'completed']);
+    }
     return query.order('enrollment_date', { ascending: true });
   };
 
@@ -93,10 +98,15 @@ const { searchParams } = new URL(request.url);
   const programNameById = new Map(
     programRows.map((p) => [p.id as string, p.name as string])
   );
-  const traineeProgramById = new Map<string, string>();
+  const traineeProgramsById = new Map<string, string[]>();
   for (const enrollment of enrollmentRows) {
-    if (!traineeProgramById.has(enrollment.trainee_id as string)) {
-      traineeProgramById.set(enrollment.trainee_id as string, enrollment.program_id as string);
+    const tid = enrollment.trainee_id as string;
+    const pid = enrollment.program_id as string;
+    const existing = traineeProgramsById.get(tid);
+    if (!existing) {
+      traineeProgramsById.set(tid, [pid]);
+    } else if (!existing.includes(pid)) {
+      existing.push(pid);
     }
   }
 
@@ -129,22 +139,39 @@ const { searchParams } = new URL(request.url);
       ? Number(((completedCount / enrollmentRows.length) * 100).toFixed(2))
       : 0;
 
-  const employmentStatusCounts = traineeRows.reduce((counts: Record<string, number>, trainee: any) => {
+  const matchedTraineeRows = programId
+    ? traineeRows.filter((trainee: any) =>
+        traineeProgramsById.get(trainee.id)?.includes(programId)
+      )
+    : traineeRows;
+
+  const employmentStatusCounts = matchedTraineeRows.reduce((counts: Record<string, number>, trainee: any) => {
     const employmentStatus = trainee.employment_status || 'Unknown';
     counts[employmentStatus] = (counts[employmentStatus] || 0) + 1;
     return counts;
   }, {});
 
-  const employmentStatusRecords = traineeRows
-    .filter((trainee: any) => !programId || traineeProgramById.has(trainee.id))
-    .map((trainee: any) => ({
-    id: trainee.id,
-    name: `${trainee.first_name || ''} ${trainee.last_name || ''}`.trim(),
-    employmentStatus: trainee.employment_status || 'Unknown',
-    traineeStatus: trainee.status || 'Unknown',
-    programId: traineeProgramById.get(trainee.id) || null,
-    program: programNameById.get(traineeProgramById.get(trainee.id) || '') || 'No program',
-  }));
+  const employmentStatusRecords = matchedTraineeRows.map((trainee: any) => {
+    const enrolledProgramIds = traineeProgramsById.get(trainee.id) || [];
+    const selectedProgramId = programId
+      ? (enrolledProgramIds.includes(programId) ? programId : null)
+      : (enrolledProgramIds[0] || null);
+    const programLabel = programId
+      ? (programNameById.get(selectedProgramId || '') || 'No program')
+      : (enrolledProgramIds
+          .map((pid) => programNameById.get(pid))
+          .filter((name): name is string => Boolean(name))
+          .join(', ') || 'No program');
+
+    return {
+      id: trainee.id,
+      name: `${trainee.first_name || ''} ${trainee.last_name || ''}`.trim(),
+      employmentStatus: trainee.employment_status || 'Unknown',
+      traineeStatus: trainee.status || 'Unknown',
+      programId: selectedProgramId,
+      program: programLabel,
+    };
+  });
 
   return successResponse({
     tenantId: targetTenantId,

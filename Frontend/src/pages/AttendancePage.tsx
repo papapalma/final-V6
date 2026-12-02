@@ -30,10 +30,13 @@ import { useAuth } from '../contexts/AuthContext';
 import { useReviewAlerts } from '../contexts/ReviewAlertsContext';
 import AttendanceDetailModal from '../components/attendance/AttendanceDetailModal';
 import { CvAdvisoryBadge, extractCvVerification } from '../components/attendance/CvAdvisoryBadge';
+import AttendanceExportMenu, { type AttendancePrintMeta } from '../components/attendance/AttendanceExportMenu';
 import AttendanceSetupWizard from '../components/attendance/AttendanceSetupWizard';
 import ScheduleFormModal from '../components/attendance/ScheduleFormModal';
 import ScheduleOverrideModal from '../components/attendance/ScheduleOverrideModal';
+import PrintableReport from '../components/PrintableReport';
 import { getFileUrl } from '../services/api';
+import type { AttendanceReport } from '../services/reportService';
 import type {
   DayAttendanceData,
   AttendanceRecord,
@@ -111,6 +114,9 @@ export default function AttendancePage() {
   const [dayModalOpen, setDayModalOpen] = useState(false);
   const [dayModalDate, setDayModalDate] = useState<string | null>(null);
   const [sendingReminder, setSendingReminder] = useState(false);
+  const [printReportData, setPrintReportData] = useState<AttendanceReport | null>(null);
+  const [printMeta, setPrintMeta] = useState<AttendancePrintMeta | null>(null);
+  const [isPrinting, setIsPrinting] = useState(false);
 
   const handledDeepLinkSearchRef = useRef<string | null>(null);
   const pendingDeepLinkRecordIdRef = useRef<string | null>(null);
@@ -221,17 +227,22 @@ export default function AttendancePage() {
       });
   }, [programId, isAuthReady, hasPermission, navigate]);
 
+  const { monthStart, monthEnd } = useMemo(() => {
+    const year = displayMonth.getFullYear();
+    const month = displayMonth.getMonth();
+    return {
+      monthStart: formatDateKey(new Date(year, month, 1)),
+      monthEnd: formatDateKey(new Date(year, month + 1, 0)),
+    };
+  }, [displayMonth]);
+
   // Load real dashboard trend + program sessions (replaces fake localStorage mock data)
   const loadOverview = useCallback(async () => {
     if (!programId) return;
-    const year = displayMonth.getFullYear();
-    const month = displayMonth.getMonth();
-    const startDate = formatDateKey(new Date(year, month, 1));
-    const endDate = formatDateKey(new Date(year, month + 1, 0));
 
     try {
       const [dashRes, sessRes] = await Promise.all([
-        attendanceService.getAdminDashboard(programId, { startDate, endDate }),
+        attendanceService.getAdminDashboard(programId, { startDate: monthStart, endDate: monthEnd }),
         sessionService.getSessionsByProgram(programId),
       ]);
       setDashboard(dashRes.data ?? null);
@@ -239,7 +250,7 @@ export default function AttendancePage() {
     } catch {
       // Non-fatal
     }
-  }, [programId, displayMonth]);
+  }, [programId, monthStart, monthEnd]);
 
   useEffect(() => {
     loadOverview();
@@ -384,6 +395,12 @@ export default function AttendancePage() {
   const presentToday = (dashboard?.summaryCards?.presentToday ?? 0) + (dashboard?.summaryCards?.lateToday ?? 0);
   const todayDateKey = formatDateKey(today);
   const hasSessionToday = sessionDateSet.has(todayDateKey);
+  const isFutureMonth = monthStart > todayDateKey;
+  const exportEndDate = monthEnd > todayDateKey && !isFutureMonth ? todayDateKey : monthEnd;
+  const rawProgramStart = typeof program?.start_date === 'string' ? program.start_date.slice(0, 10) : undefined;
+  const rawProgramEnd = typeof program?.end_date === 'string' ? program.end_date.slice(0, 10) : undefined;
+  const programExportEndDate =
+    rawProgramEnd && rawProgramEnd < todayDateKey ? rawProgramEnd : todayDateKey;
 
   const handleSendAttendanceReminder = async () => {
     if (!programId) return;
@@ -408,9 +425,62 @@ export default function AttendancePage() {
     }
   };
 
+  useEffect(() => {
+    const handleAfterPrint = () => {
+      setIsPrinting(false);
+      setPrintReportData(null);
+      setPrintMeta(null);
+    };
+    window.addEventListener('afterprint', handleAfterPrint);
+    return () => {
+      window.removeEventListener('afterprint', handleAfterPrint);
+    };
+  }, []);
+
+  const handlePrintAttendanceReport = useCallback(async (report: AttendanceReport, meta?: AttendancePrintMeta) => {
+    if (typeof window.print !== 'function') {
+      toast.error('Print functionality is not supported in your browser. Please use PDF export.');
+      return;
+    }
+
+    try {
+      setPrintReportData(report);
+      setPrintMeta(meta ?? null);
+      setIsPrinting(true);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      window.print();
+    } catch {
+      toast.error('Failed to open print dialog. Please try exporting as PDF instead.');
+      setIsPrinting(false);
+      setPrintReportData(null);
+      setPrintMeta(null);
+    }
+  }, []);
+
+  const userWithDisplay = user as ({ name?: string; username?: string; email?: string; role?: string } | null);
+
   return (
     <DashboardLayout>
-      <div className="min-h-[calc(100dvh-80px)] p-4">
+      {isPrinting && printReportData && (
+        <PrintableReport
+          reportTitle={`${program?.name || 'Program'} — Attendance Report${printMeta?.scope === 'program' ? ' (Full Program)' : ''}`}
+          dateFrom={printMeta?.startDate || monthStart}
+          dateTo={printMeta?.endDate || exportEndDate}
+          reportType="attendance"
+          generatedAt={new Date().toISOString()}
+          attendanceReport={printReportData}
+          generatedBy={{
+            name: userWithDisplay?.name || userWithDisplay?.username || userWithDisplay?.email,
+            role: user?.role,
+          }}
+          roleFlags={{
+            isLocalAdmin,
+            isTrainingStaff: user?.role === 'staff_training_coordinator',
+          }}
+        />
+      )}
+
+      <div className={`min-h-[calc(100dvh-80px)] p-4 ${isPrinting ? 'hidden print:hidden no-print' : ''}`}>
         <div className="min-h-[calc(100dvh-80px)] flex flex-col max-w-5xl mx-auto space-y-4">
           {/* Header */}
           <div className="flex flex-wrap items-center justify-between gap-3 shrink-0">
@@ -439,7 +509,7 @@ export default function AttendancePage() {
               </div>
             </div>
 
-            <div className="flex items-center gap-3 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 sm:gap-3 shrink-0">
               <div className="flex items-center gap-1.5 rounded-lg border bg-card py-1.5 px-3">
                 <CheckCircle2 className="size-3.5 text-emerald-600 dark:text-emerald-400" />
                 <span className="text-xs font-semibold text-foreground tabular-nums">
@@ -452,13 +522,25 @@ export default function AttendancePage() {
                   {summaryRate}% rate
                 </span>
               </div>
+              {canOverride && programId && (
+                <AttendanceExportMenu
+                  programId={programId}
+                  programName={program?.name}
+                  startDate={monthStart}
+                  endDate={exportEndDate}
+                  programStartDate={rawProgramStart}
+                  programEndDate={programExportEndDate}
+                  onPrint={handlePrintAttendanceReport}
+                  disabled={isPrinting}
+                />
+              )}
               {canOverride && hasSessionToday && (
                 <Button
                   size="sm"
                   variant="outline"
                   onClick={handleSendAttendanceReminder}
                   disabled={sendingReminder}
-                  className="gap-1.5 py-2 px-3.5 text-xs"
+                  className="report-action-btn gap-1.5 py-2 px-3.5 text-xs"
                   title="Send push attendance reminder to trainees who have not checked in today"
                 >
                   {sendingReminder ? (
@@ -474,7 +556,7 @@ export default function AttendancePage() {
                   size="sm"
                   variant="outline"
                   onClick={() => setWizardOpen(true)}
-                  className="gap-1.5 py-2 px-3.5 text-xs"
+                  className="report-action-btn gap-1.5 py-2 px-3.5 text-xs"
                 >
                   <Zap className="size-3.5 text-primary" />
                   Setup Wizard

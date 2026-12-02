@@ -24,6 +24,8 @@ import {
   calculateDateRangeInPHT,
 } from '@/lib/timezone';
 import { mergeAttendanceCvVerification } from '@/lib/cvVerification';
+import { finalizePastAttendance, getTodayPHT } from '@/services/attendanceFinalizationService';
+import { logger } from '@/utils/logger';
 import type {
   AttendanceCvVerification,
   SessionCvVerification,
@@ -285,12 +287,32 @@ class AttendanceService {
    * Injects tenant_id when provided so the record is properly scoped.
    */
   async markAttendance(data: MarkAttendanceData) {
+    // Check existing record so staff/admin overrides cleanly clear stale auto-absent
+    // half-day flags without erasing real self-service punch timestamps.
+    const { data: existingRow } = await supabaseAdmin
+      .from('attendance')
+      .select('id, morning_time_in, afternoon_time_out, submission_method')
+      .eq('session_id', data.session_id)
+      .eq('trainee_id', data.trainee_id)
+      .maybeSingle();
+
     const attendanceData: Record<string, unknown> = {
       session_id: data.session_id,
       trainee_id: data.trainee_id,
       status: data.status,
+      submission_method: 'manual',
       notes: data.notes ?? null,
     };
+
+    const hasSelfServicePunch = Boolean(
+      existingRow?.morning_time_in || existingRow?.afternoon_time_out
+    );
+
+    if (!hasSelfServicePunch) {
+      const halfDayStatus = data.status === 'excused' ? null : data.status;
+      attendanceData.morning_status = halfDayStatus;
+      attendanceData.afternoon_status = halfDayStatus;
+    }
 
     if (data.status === 'present' || data.status === 'late') {
       attendanceData.check_in_time = new Date().toISOString();
@@ -943,6 +965,23 @@ const computedSessionStatus: 'present' | 'late' = isLate ? 'late' : 'present';
       return result;
     }
 
+    // Auto-finalize past missed days in this month before reading trainee calendar
+    if (startDate < today) {
+      try {
+        await finalizePastAttendance({
+          tenantId,
+          programId,
+          startDate,
+          endDate,
+        });
+      } catch (finalizeErr: unknown) {
+        logger.warn('[ATTENDANCE] Non-fatal auto-finalization error in getMonthlyCalendar', {
+          programId,
+          error: finalizeErr instanceof Error ? finalizeErr.message : String(finalizeErr),
+        });
+      }
+    }
+
     // Fetch all attendance records for this trainee in the month
 
 let attQuery = supabaseAdmin
@@ -1062,6 +1101,24 @@ const result: CalendarDayData[] = [];
     records: any[];
     noRecord: any[];
   }> {
+    // Auto-finalize this date if it is strictly in the past (after midnight PHT)
+    if (date < getTodayPHT()) {
+      try {
+        await finalizePastAttendance({
+          tenantId,
+          programId,
+          startDate: date,
+          endDate: date,
+        });
+      } catch (finalizeErr: unknown) {
+        logger.warn('[ATTENDANCE] Non-fatal auto-finalization error in getDayAttendanceForAdmin', {
+          programId,
+          date,
+          error: finalizeErr instanceof Error ? finalizeErr.message : String(finalizeErr),
+        });
+      }
+    }
+
     // Find the session for this program on this date
 
 let sessionQuery = supabaseAdmin
@@ -1126,6 +1183,21 @@ let attQuery = supabaseAdmin
     const month = String(thirtyDaysAgo.getMonth() + 1).padStart(2, '0');
     const date = String(thirtyDaysAgo.getDate()).padStart(2, '0');
     const thirtyDaysAgoStr = `${year}-${month}-${date}`;
+
+    // Ensure past sessions for this program are finalized before computing dashboard totals & trends
+    try {
+      await finalizePastAttendance({
+        tenantId,
+        programId,
+        startDate: filters.startDate,
+        endDate: filters.endDate,
+      });
+    } catch (finalizeErr: unknown) {
+      logger.warn('[ATTENDANCE] Non-fatal auto-finalization error in getAdminDashboard', {
+        programId,
+        error: finalizeErr instanceof Error ? finalizeErr.message : String(finalizeErr),
+      });
+    }
 
     // Today's summary
 

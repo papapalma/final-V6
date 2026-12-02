@@ -8,6 +8,16 @@ jest.mock('@/lib/supabase-admin', () => ({
   },
 }));
 
+jest.mock('@/services/attendanceFinalizationService', () => ({
+  finalizePastAttendance: jest.fn().mockResolvedValue({
+    todayPHT: '2026-12-02',
+    sessionsChecked: 0,
+    insertedAbsentCount: 0,
+    updatedHalfDayCount: 0,
+  }),
+  getTodayPHT: jest.fn(() => '2026-12-02'),
+}));
+
 import { attendanceService } from '../attendanceService';
 
 function createBuilder(result: { data: any; error: any }) {

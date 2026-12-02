@@ -92,7 +92,8 @@ export function formatReportType(type: string): string {
     'all': 'All Activity',
     'trainees': 'Trainees Only',
     'items': 'Items Only',
-    'lendings': 'Lendings Only'
+    'lendings': 'Lendings Only',
+    'attendance': 'Attendance Only'
   };
   return typeMap[type] || type;
 }

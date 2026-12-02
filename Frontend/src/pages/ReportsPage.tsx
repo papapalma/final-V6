@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import DashboardLayout from '../components/DashboardLayout';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '../components/ui/card';
 import { Button } from '../components/ui/button';
@@ -7,13 +7,31 @@ import { Label } from '../components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../components/ui/select';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '../components/ui/collapsible';
 import { Skeleton } from '../components/ui/skeleton';
-import { Download, FileText, ChevronDown, Printer, Loader2, FileSpreadsheet } from 'lucide-react';
+import { ChevronDown } from 'lucide-react';
 import { toast } from 'sonner';
-import reportService from '../services/reportService';
+import reportService, {
+  type ActivityReport,
+  type AttendanceReport,
+  type DashboardStats,
+  type InventoryReport,
+  type ProgramReport,
+  type ReportFilters,
+  type TraineeReport,
+} from '../services/reportService';
 import api from '../services/api';
 import logger from '../utils/logger';
 import PrintableReport from '../components/PrintableReport';
-import { exportReportsToExcel } from '../utils/excelExport';
+import AttendanceReportSection, { type AttendanceReportState } from '../components/reports/AttendanceReportSection';
+import SectionExportMenu from '../components/reports/SectionExportMenu';
+import {
+  exportActivitySection,
+  exportAttendanceSection,
+  exportCategorySection,
+  exportEmploymentStatusSection,
+  exportProgramEnrollmentSection,
+  type ReportSectionKey,
+  type SectionExportFormat,
+} from '../utils/reportSectionExport';
 import { getLocalIsoDate } from '../utils/printFormatters';
 import { useAuth } from '../contexts/AuthContext';
 import {
@@ -30,6 +48,43 @@ import {
   ResponsiveContainer,
 } from 'recharts';
 
+interface ActivityChartPoint {
+  date: string;
+  borrowed: number;
+  returned: number;
+}
+
+interface CategoryChartPoint {
+  name: string;
+  value: number;
+}
+
+interface ProgramStatRow {
+  id: string;
+  program: string;
+  trainees: number;
+  enrolledCount: number;
+  completedCount: number;
+  completionRate: number;
+  capacity: number;
+  status: string;
+  students: string[];
+}
+
+interface ProgramOption {
+  id: string;
+  name: string;
+}
+
+interface EmploymentStatusRecord {
+  id: string;
+  name: string;
+  employmentStatus: string;
+  traineeStatus: string;
+  programId: string | null;
+  program: string;
+}
+
 export default function ReportsPage() {
   const { isAuthReady, hasPermission, user } = useAuth();
   const isInventoryStaff = user?.role === 'staff_inventory_manager';
@@ -44,16 +99,19 @@ export default function ReportsPage() {
   const [reportType, setReportType] = useState('all');
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [loading, setLoading] = useState(true);
-  const [activityData, setActivityData] = useState<any[]>([]);
-  const [categoryData, setCategoryData] = useState<any[]>([]);
-  const [programData, setProgramData] = useState<any[]>([]);
-  const [employmentStatusRecords, setEmploymentStatusRecords] = useState<Array<{ id: string; name: string; employmentStatus: string; traineeStatus: string; programId: string | null; program: string }>>([]);
+  const [activityData, setActivityData] = useState<ActivityChartPoint[]>([]);
+  const [categoryData, setCategoryData] = useState<CategoryChartPoint[]>([]);
+  const [programData, setProgramData] = useState<ProgramStatRow[]>([]);
+  const [programOptions, setProgramOptions] = useState<ProgramOption[]>([]);
+  const [employmentStatusRecords, setEmploymentStatusRecords] = useState<EmploymentStatusRecord[]>([]);
   const [employmentProgramFilter, setEmploymentProgramFilter] = useState('all');
   const [traineeStatusFilter, setTraineeStatusFilter] = useState('all');
-  const [selectedProgram, setSelectedProgram] = useState('all');
+  const [selectedProgramId, setSelectedProgramId] = useState('all');
+  const [attendanceState, setAttendanceState] = useState<AttendanceReportState>({ status: 'idle' });
   
-  // Print state management
+  // Print state management (scoped to the selected section)
   const [isPrinting, setIsPrinting] = useState(false);
+  const [printSection, setPrintSection] = useState<ReportSectionKey | null>(null);
   
   // Summary statistics state
   const [totalLendings, setTotalLendings] = useState(0);
@@ -63,6 +121,7 @@ export default function ReportsPage() {
   const [totalTrainees, setTotalTrainees] = useState(0);
   const [totalPrograms, setTotalPrograms] = useState(0);
   const reportRequestIdRef = useRef(0);
+  const attendanceRequestIdRef = useRef(0);
 
   const COLORS = ['#1976D2', '#43A047', '#FBC02D', '#00ACC1'];
 
@@ -82,7 +141,16 @@ export default function ReportsPage() {
     }
 
     fetchReportData(appliedDateFrom, appliedDateTo);
-  }, [appliedDateFrom, appliedDateTo, isAuthReady, isInventoryStaff, isTrainingStaff, employmentProgramFilter, traineeStatusFilter]);
+  }, [
+    appliedDateFrom,
+    appliedDateTo,
+    isAuthReady,
+    isInventoryStaff,
+    isTrainingStaff,
+    selectedProgramId,
+    employmentProgramFilter,
+    traineeStatusFilter,
+  ]);
 
   const handleApplyFilters = () => {
     if (dateFrom && dateTo && dateFrom > dateTo) {
@@ -97,7 +165,7 @@ export default function ReportsPage() {
   };
 
   useEffect(() => {
-    if (isInventoryStaff && reportType === 'all') {
+    if (isInventoryStaff && (reportType === 'all' || reportType === 'attendance' || reportType === 'trainees')) {
       setReportType('items');
     }
     if (isTrainingStaff && reportType === 'all') {
@@ -106,26 +174,50 @@ export default function ReportsPage() {
   }, [isInventoryStaff, isTrainingStaff, reportType]);
 
   const isForbidden = (error: unknown) => {
-    const status = (error as any)?.status ?? (error as any)?.response?.status;
+    const err = error as { status?: number; response?: { status?: number } } | null;
+    const status = err?.status ?? err?.response?.status;
     return status === 403 || status === 404;
   };
 
   const fetchReportData = async (start = appliedDateFrom, end = appliedDateTo) => {
     const requestId = ++reportRequestIdRef.current;
+    const attendanceReqId = ++attendanceRequestIdRef.current;
     try {
       setLoading(true);
-      const filters = {
+      if (isInventoryStaff) {
+        setAttendanceState({ status: 'idle' });
+      } else {
+        setAttendanceState({ status: 'loading' });
+      }
+
+      const filters: ReportFilters = {
         startDate: start,
-        endDate: end
+        endDate: end,
       };
-      const traineeReportFilters = {
+      const effectiveTraineeProgramId =
+        selectedProgramId !== 'all'
+          ? selectedProgramId
+          : employmentProgramFilter !== 'all'
+            ? employmentProgramFilter
+            : undefined;
+      const traineeReportFilters: ReportFilters = {
         ...filters,
-        ...(employmentProgramFilter !== 'all' ? { program_id: employmentProgramFilter } : {}),
+        ...(effectiveTraineeProgramId ? { program_id: effectiveTraineeProgramId } : {}),
         ...(traineeStatusFilter !== 'all' ? { trainee_status: traineeStatusFilter } : {}),
       };
-      const employmentReportFilters = {
-        ...(employmentProgramFilter !== 'all' ? { program_id: employmentProgramFilter } : {}),
+      const employmentReportFilters: ReportFilters = {
+        ...filters,
+        ...(effectiveTraineeProgramId ? { program_id: effectiveTraineeProgramId } : {}),
         ...(traineeStatusFilter !== 'all' ? { trainee_status: traineeStatusFilter } : {}),
+      };
+      const programReportFilters: ReportFilters = {
+        ...filters,
+        ...(selectedProgramId !== 'all' ? { program_id: selectedProgramId } : {}),
+      };
+      const attendanceReportFilters: ReportFilters & { programId?: string } = {
+        startDate: start,
+        endDate: end,
+        ...(selectedProgramId !== 'all' ? { programId: selectedProgramId } : {}),
       };
 
       const shouldFetchActivity = !isTrainingStaff && (isInventoryStaff || hasPermission('canViewActivityLogs'));
@@ -137,6 +229,7 @@ export default function ReportsPage() {
         activityResult,
         inventoryResult,
         programResult,
+        attendanceResult,
       ] = await Promise.allSettled([
         isTrainingStaff
           ? reportService.getTraineeReport(traineeReportFilters)
@@ -151,7 +244,10 @@ export default function ReportsPage() {
           ? reportService.getInventoryReport(filters)
           : Promise.resolve(null),
         !isInventoryStaff
-          ? reportService.getProgramReport()
+          ? reportService.getProgramReport(programReportFilters)
+          : Promise.resolve(null),
+        !isInventoryStaff
+          ? reportService.getAttendanceReport(attendanceReportFilters)
           : Promise.resolve(null),
       ]);
 
@@ -161,7 +257,8 @@ export default function ReportsPage() {
 
       if (isTrainingStaff) {
         if (summaryResult.status === 'fulfilled') {
-          setNewTrainees((summaryResult.value as any)?.totalEnrollments || 0);
+          const traineeSummary = summaryResult.value as TraineeReport | null;
+          setNewTrainees(traineeSummary?.totalEnrollments || 0);
         } else {
           if (!isForbidden(summaryResult.reason)) {
             logger.error('Failed to fetch trainee report', { error: summaryResult.reason });
@@ -173,7 +270,7 @@ export default function ReportsPage() {
         setActiveLoans(0);
       } else {
         if (summaryResult.status === 'fulfilled' && summaryResult.value) {
-          const dashboardStats = summaryResult.value as any;
+          const dashboardStats = summaryResult.value as DashboardStats;
           setTotalLendings(dashboardStats.lending?.total ?? 0);
           setItemsReturned(dashboardStats.lending?.returned ?? 0);
           setActiveLoans(dashboardStats.lending?.active ?? 0);
@@ -191,7 +288,8 @@ export default function ReportsPage() {
 
       if (isLocalAdmin) {
         if (employmentResult.status === 'fulfilled') {
-          setEmploymentStatusRecords((employmentResult.value as any)?.employmentStatusRecords || []);
+          const traineeReport = employmentResult.value as TraineeReport | null;
+          setEmploymentStatusRecords(traineeReport?.employmentStatusRecords || []);
         } else {
           if (!isForbidden(employmentResult.reason)) {
             logger.error('Failed to fetch employment status report', { error: employmentResult.reason });
@@ -204,9 +302,9 @@ export default function ReportsPage() {
 
       if (shouldFetchActivity) {
         if (activityResult.status === 'fulfilled') {
-          const activityResponse: any = activityResult.value;
+          const activityResponse = activityResult.value as ActivityReport | null;
           if (activityResponse?.trend) {
-            setActivityData(activityResponse.trend.map((item: any) => ({
+            setActivityData(activityResponse.trend.map((item) => ({
               date: new Date(item.date).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }),
               borrowed: item.borrowed || 0,
               returned: item.returned || 0
@@ -227,7 +325,7 @@ export default function ReportsPage() {
       if (isTrainingStaff) {
         setCategoryData([]);
       } else if (inventoryResult.status === 'fulfilled') {
-        const inventoryResponse: any = inventoryResult.value;
+        const inventoryResponse = inventoryResult.value as InventoryReport | null;
         if (inventoryResponse?.byCategory) {
           const categoryEntries = Object.entries(inventoryResponse.byCategory);
           setCategoryData(categoryEntries.map(([name, value]) => ({ name, value })));
@@ -243,10 +341,11 @@ export default function ReportsPage() {
 
       if (isInventoryStaff) {
         setProgramData([]);
+        setProgramOptions([]);
       } else if (programResult.status === 'fulfilled') {
-        const programResponse: any = programResult.value;
+        const programResponse = programResult.value as ProgramReport | null;
         if (programResponse?.programStats) {
-          setProgramData(programResponse.programStats.map((item: any) => {
+          const mappedPrograms: ProgramStatRow[] = programResponse.programStats.map((item) => {
             const students = Array.isArray(item.students) ? item.students : [];
             const enrolledCount = typeof item.enrolledCount === 'number' ? item.enrolledCount : students.length;
             return {
@@ -260,7 +359,18 @@ export default function ReportsPage() {
               status: item.status || 'active',
               students,
             };
-          }));
+          });
+          setProgramData(mappedPrograms);
+
+          // Keep an unfiltered list of all programs so the dropdown always shows all programs
+          if (selectedProgramId === 'all') {
+            setProgramOptions(mappedPrograms.map((item) => ({ id: item.id, name: item.program })));
+          } else {
+            setProgramOptions((prev) => {
+              if (prev.length > 0) return prev;
+              return mappedPrograms.map((item) => ({ id: item.id, name: item.program }));
+            });
+          }
         } else {
           setProgramData([]);
         }
@@ -269,6 +379,30 @@ export default function ReportsPage() {
           logger.error('Failed to fetch program report', { error: programResult.reason });
         }
         setProgramData([]);
+      }
+
+      if (attendanceReqId === attendanceRequestIdRef.current) {
+        if (isInventoryStaff) {
+          setAttendanceState({ status: 'idle' });
+        } else if (attendanceResult.status === 'fulfilled') {
+          const attendanceResponse = attendanceResult.value as AttendanceReport | null | undefined;
+          if (attendanceResponse && attendanceResponse.summary) {
+            setAttendanceState({ status: 'success', data: attendanceResponse });
+          } else {
+            setAttendanceState({ status: 'idle' });
+          }
+        } else {
+          if (isForbidden(attendanceResult.reason)) {
+            setAttendanceState({ status: 'idle' });
+          } else {
+            logger.error('Failed to fetch attendance report', { error: attendanceResult.reason });
+            const message =
+              attendanceResult.reason instanceof Error
+                ? attendanceResult.reason.message
+                : 'Unable to load attendance analytics right now.';
+            setAttendanceState({ status: 'error', message });
+          }
+        }
       }
     } catch (error) {
       if (requestId !== reportRequestIdRef.current) {
@@ -279,6 +413,12 @@ export default function ReportsPage() {
       setActivityData([]);
       setCategoryData([]);
       setProgramData([]);
+      if (!isInventoryStaff) {
+        setAttendanceState({
+          status: 'error',
+          message: error instanceof Error ? error.message : 'Unable to load attendance analytics right now.',
+        });
+      }
     } finally {
       if (requestId === reportRequestIdRef.current) {
         setLoading(false);
@@ -286,96 +426,217 @@ export default function ReportsPage() {
     }
   };
 
-  const handleExport = async (format: string) => {
+  const retryAttendanceReport = useCallback(async () => {
+    if (isInventoryStaff) return;
+    const requestId = ++attendanceRequestIdRef.current;
+    setAttendanceState({ status: 'loading' });
     try {
-      const exportType = isInventoryStaff && reportType === 'all'
-        ? 'items'
-        : isTrainingStaff && reportType === 'all'
-          ? 'trainees'
-          : reportType;
-      if (format === 'pdf') {
-        await reportService.exportReportToPDF(exportType, {
-          startDate: dateFrom,
-          endDate: dateTo
+      const data = await reportService.getAttendanceReport({
+        startDate: appliedDateFrom,
+        endDate: appliedDateTo,
+        ...(selectedProgramId !== 'all' ? { programId: selectedProgramId } : {}),
+      });
+      if (requestId !== attendanceRequestIdRef.current) return;
+      if (data && data.summary) {
+        setAttendanceState({ status: 'success', data });
+      } else {
+        setAttendanceState({ status: 'idle' });
+      }
+    } catch (error) {
+      if (requestId !== attendanceRequestIdRef.current) return;
+      if (isForbidden(error)) {
+        setAttendanceState({ status: 'idle' });
+        return;
+      }
+      logger.error('Failed to retry attendance report', { error });
+      const message =
+        error instanceof Error ? error.message : 'Unable to load attendance analytics right now.';
+      setAttendanceState({ status: 'error', message });
+    }
+  }, [appliedDateFrom, appliedDateTo, isInventoryStaff, selectedProgramId]);
+
+  const attendanceData = attendanceState.status === 'success' ? attendanceState.data : null;
+
+  const selectedProgramName =
+    selectedProgramId === 'all'
+      ? undefined
+      : programOptions.find((program) => program.id === selectedProgramId)?.name ??
+        programData.find((program) => program.id === selectedProgramId)?.program;
+
+  const pageTitle = isInventoryStaff ? 'Inventory Reports' : isTrainingStaff ? 'Trainee & Program Reports' : 'Reports & Analytics';
+
+  const effectiveEmploymentProgramId =
+    selectedProgramId !== 'all' ? selectedProgramId : employmentProgramFilter;
+  const filteredEmploymentRecords = employmentStatusRecords.filter((record) =>
+    (effectiveEmploymentProgramId === 'all' || record.programId === effectiveEmploymentProgramId) &&
+    (traineeStatusFilter === 'all' || record.traineeStatus === traineeStatusFilter)
+  );
+  const employmentProgramOptions = programOptions.filter((program) =>
+    employmentStatusRecords.some((record) => record.programId === program.id)
+  );
+  const traineeStatusOptions = [...new Set(employmentStatusRecords.map((record) => record.traineeStatus))];
+  const filteredProgramData = programData.filter(
+    (program) => selectedProgramId === 'all' || program.id === selectedProgramId
+  );
+
+  const employmentProgramLabel =
+    effectiveEmploymentProgramId === 'all'
+      ? 'All Programs'
+      : programOptions.find((program) => program.id === effectiveEmploymentProgramId)?.name ??
+        programData.find((program) => program.id === effectiveEmploymentProgramId)?.program ??
+        'Selected Program';
+  const traineeStatusLabel =
+    traineeStatusFilter === 'all' ? 'All Trainees' : traineeStatusFilter;
+  const employmentFilterSummary = `${employmentProgramLabel} • ${traineeStatusLabel}`;
+  const attendanceFilterSummary = `${selectedProgramName || 'All Programs'} • ${dateFrom} to ${dateTo}`;
+
+  const handleSectionExport = (section: ReportSectionKey, format: SectionExportFormat) => {
+    try {
+      if (section === 'activity') {
+        exportActivitySection(format, activityData, {
+          dateFrom,
+          dateTo,
+          totalLendings,
+          itemsReturned,
+          activeLoans,
         });
-      } else if (format === 'csv') {
-        await reportService.exportReportToCSV(exportType, {
-          startDate: dateFrom,
-          endDate: dateTo
+      } else if (section === 'categories') {
+        exportCategorySection(format, categoryData);
+      } else if (section === 'programs') {
+        exportProgramEnrollmentSection(format, filteredProgramData, {
+          selectedProgramName,
+        });
+      } else if (section === 'employment') {
+        exportEmploymentStatusSection(format, filteredEmploymentRecords, {
+          programFilterLabel: employmentProgramLabel,
+          traineeStatusFilterLabel: traineeStatusLabel,
+        });
+      } else if (section === 'attendance') {
+        exportAttendanceSection(format, attendanceData, {
+          programName: selectedProgramName,
+          dateFrom,
+          dateTo,
         });
       }
-      toast.success(`Report exported as ${format.toUpperCase()}`);
+
+      const formatLabel = format === 'excel' ? 'Excel' : format.toUpperCase();
+      toast.success(`Exported report as ${formatLabel}`);
     } catch (error) {
-      logger.error('Export failed', { error });
-      toast.error(`Failed to export report as ${format.toUpperCase()}`);
+      logger.error('Section export failed', { section, format, error });
+      const message = error instanceof Error ? error.message : 'Failed to export report';
+      toast.error(message);
     }
   };
 
-  const handlePrint = async () => {
-    // Feature detection - check if window.print is supported
+  const handleSectionPrint = async (section: ReportSectionKey) => {
     if (typeof window.print !== 'function') {
       toast.error('Print functionality is not supported in your browser. Please use PDF export.');
       return;
     }
-    
+
     try {
+      setPrintSection(section);
       setIsPrinting(true);
-      
-      // Small delay to ensure PrintableReport renders
-      await new Promise(resolve => setTimeout(resolve, 100));
-      
-      // Trigger browser print dialog
+
+      // Small delay to ensure PrintableReport renders cleanly
+      await new Promise((resolve) => setTimeout(resolve, 100));
+
       window.print();
     } catch (error) {
-      logger.error('Print failed', { error });
+      logger.error('Print failed', { section, error });
       toast.error('Failed to open print dialog. Please try exporting as PDF instead.');
       setIsPrinting(false);
+      setPrintSection(null);
     }
   };
 
-  // Set up afterprint event listener to reset isPrinting state
+  // Set up afterprint event listener to reset print state
   useEffect(() => {
     const handleAfterPrint = () => {
       setIsPrinting(false);
+      setPrintSection(null);
     };
-    
+
     window.addEventListener('afterprint', handleAfterPrint);
-    
+
     return () => {
       window.removeEventListener('afterprint', handleAfterPrint);
     };
   }, []);
 
-  const filteredEmploymentRecords = employmentStatusRecords.filter((record) =>
-    (employmentProgramFilter === 'all' || record.programId === employmentProgramFilter) &&
-    (traineeStatusFilter === 'all' || record.traineeStatus === traineeStatusFilter)
-  );
-  const employmentProgramOptions = programData.filter((program) =>
-    employmentStatusRecords.some((record) => record.programId === program.id)
-  );
-  const traineeStatusOptions = [...new Set(employmentStatusRecords.map((record) => record.traineeStatus))];
-  const filteredProgramData = programData.filter(
-    (program) => selectedProgram === 'all' || program.program === selectedProgram
-  );
+  const getPrintMeta = (section: ReportSectionKey | null): {
+    title: string;
+    reportType: string;
+    filterSummary?: string;
+  } => {
+    switch (section) {
+      case 'activity':
+        return {
+          title: 'Borrowing Activity Trend Report',
+          reportType: 'lendings',
+          filterSummary: `${dateFrom} to ${dateTo}`,
+        };
+      case 'categories':
+        return {
+          title: 'Items by Category Report',
+          reportType: 'items',
+        };
+      case 'programs':
+        return {
+          title: selectedProgramName
+            ? `${selectedProgramName} — Trainees by Program`
+            : 'Trainees by Program Report',
+          reportType: 'trainees',
+          filterSummary: `Program: ${selectedProgramName || 'All Programs'}`,
+        };
+      case 'employment':
+        return {
+          title: 'Employment Status Report',
+          reportType: 'trainees',
+          filterSummary: `Program: ${employmentProgramLabel} • Status: ${traineeStatusLabel}`,
+        };
+      case 'attendance':
+        return {
+          title: selectedProgramName
+            ? `${selectedProgramName} — Attendance Report`
+            : 'Attendance Analytics Report',
+          reportType: 'attendance',
+          filterSummary: `Program: ${selectedProgramName || 'All Programs'}`,
+        };
+      default:
+        return {
+          title: pageTitle,
+          reportType,
+        };
+    }
+  };
+
+  const activePrintMeta = getPrintMeta(printSection);
 
   // Role and Report Type visibility flags
   const showLendingKpis = !isTrainingStaff && (reportType === 'all' || reportType === 'lendings' || reportType === 'items');
   const showTraineeKpis = !isInventoryStaff && (reportType === 'all' || reportType === 'trainees');
+  const showSummaryKpiGrid = isTrainingStaff ? reportType !== 'attendance' : (showLendingKpis || showTraineeKpis);
   const showActivityTrendSection = !isTrainingStaff && (isInventoryStaff || hasPermission('canViewActivityLogs')) && (reportType === 'all' || reportType === 'lendings');
   const showCategorySection = !isTrainingStaff && (reportType === 'all' || reportType === 'items');
   const showProgramSection = !isInventoryStaff && (reportType === 'all' || reportType === 'trainees');
+  const showAttendanceSection = !isInventoryStaff && (reportType === 'all' || reportType === 'attendance');
   const showEmploymentSection = isLocalAdmin && (reportType === 'all' || reportType === 'trainees');
-  const pageTitle = isInventoryStaff ? 'Inventory Reports' : isTrainingStaff ? 'Trainee & Program Reports' : 'Reports & Analytics';
+  const hasStandardCharts = showActivityTrendSection || showCategorySection || showProgramSection || showEmploymentSection;
+  const printableAttendanceReport = !isInventoryStaff && (reportType === 'all' || reportType === 'attendance') ? attendanceData : null;
+  const userWithDisplay = user as ({ name?: string; username?: string; email?: string; role?: string } | null);
 
   return (
     <DashboardLayout title={pageTitle}>
       {/* Conditionally render PrintableReport when isPrinting is true */}
       {isPrinting && (
         <PrintableReport
-          reportTitle={pageTitle}
+          reportTitle={activePrintMeta.title}
           dateFrom={dateFrom}
           dateTo={dateTo}
-          reportType={reportType}
+          reportType={activePrintMeta.reportType}
+          printSection={printSection}
+          filterSummary={activePrintMeta.filterSummary}
           generatedAt={new Date().toISOString()}
           summaryStats={{
             totalLendings,
@@ -387,9 +648,10 @@ export default function ReportsPage() {
           activityData={activityData}
           categoryData={categoryData}
           programData={filteredProgramData}
+          attendanceReport={printableAttendanceReport}
           employmentData={filteredEmploymentRecords}
           generatedBy={{
-            name: (user as any)?.name || (user as any)?.username || user?.email,
+            name: userWithDisplay?.name || userWithDisplay?.username || userWithDisplay?.email,
             role: user?.role,
           }}
           roleFlags={{
@@ -402,75 +664,12 @@ export default function ReportsPage() {
       
       <div className={`space-y-6 ${isPrinting ? 'hidden print:hidden no-print' : ''}`}>
         {/* Header */}
-        <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
           <div className="space-y-1">
             <h2 className="text-lg sm:text-2xl font-bold tracking-tight">Reports</h2>
             <p className="text-xs sm:text-sm text-muted-foreground leading-relaxed">
-              {isInventoryStaff ? 'View inventory and borrowing analytics' : isTrainingStaff ? 'View trainee and program analytics' : 'View and export analytics data'}
+              {isInventoryStaff ? 'View inventory and borrowing analytics' : isTrainingStaff ? 'View trainee and program analytics' : 'View and export analytics data per report section'}
             </p>
-          </div>
-          <div className="flex flex-wrap gap-2">
-            <Button variant="outline" size="sm" onClick={() => handleExport('csv')} className="report-action-btn flex-1 sm:flex-none h-9 py-2 px-3.5 text-xs sm:text-sm">
-              <FileText className="mr-1.5 sm:mr-2 size-3.5 sm:size-4" />
-              <span className="hidden sm:inline">Export CSV</span>
-              <span className="inline sm:hidden">CSV</span>
-            </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => {
-                try {
-                  exportReportsToExcel({
-                    reportTitle: pageTitle,
-                    dateFrom,
-                    dateTo,
-                    summaryStats: {
-                      totalLendings,
-                      itemsReturned,
-                      activeLoans,
-                      newTrainees,
-                    },
-                    activityData,
-                    categoryData,
-                    programData: filteredProgramData,
-                  });
-                  toast.success('Exported report to Excel');
-                } catch (err: any) {
-                  toast.error(err.message || 'Failed to export report to Excel');
-                }
-              }}
-              className="report-action-btn flex-1 sm:flex-none h-9 py-2 px-3.5 text-xs sm:text-sm"
-            >
-              <FileSpreadsheet className="mr-1.5 sm:mr-2 size-3.5 sm:size-4 text-emerald-600" />
-              <span className="hidden sm:inline">Export Excel</span>
-              <span className="inline sm:hidden">Excel</span>
-            </Button>
-            <Button variant="outline" size="sm" onClick={() => handleExport('pdf')} className="report-action-btn flex-1 sm:flex-none h-9 py-2 px-3.5 text-xs sm:text-sm">
-              <Download className="mr-1.5 sm:mr-2 size-3.5 sm:size-4" />
-              <span className="hidden sm:inline">Export PDF</span>
-              <span className="inline sm:hidden">PDF</span>
-            </Button>
-            <Button 
-              variant="outline" 
-              size="sm"
-              onClick={handlePrint}
-              disabled={isPrinting}
-              className="report-action-btn flex-1 sm:flex-none h-9 py-2 px-3.5 text-xs sm:text-sm"
-            >
-              {isPrinting ? (
-                <>
-                  <Loader2 className="mr-1.5 sm:mr-2 size-3.5 sm:size-4 animate-spin" />
-                  <span className="hidden sm:inline">Preparing...</span>
-                  <span className="inline sm:hidden">...</span>
-                </>
-              ) : (
-                <>
-                  <Printer className="mr-1.5 sm:mr-2 size-3.5 sm:size-4" />
-                  <span className="hidden sm:inline">Print</span>
-                  <span className="inline sm:hidden">Prt</span>
-                </>
-              )}
-            </Button>
           </div>
         </div>
 
@@ -480,7 +679,7 @@ export default function ReportsPage() {
             <CardTitle className="text-base">Filters</CardTitle>
           </CardHeader>
           <CardContent>
-            <div className="grid gap-4 md:grid-cols-4">
+            <div className={`grid gap-4 ${isInventoryStaff ? 'md:grid-cols-4' : 'md:grid-cols-2 lg:grid-cols-5'}`}>
               <div className="space-y-1.5">
                 <Label htmlFor="dateFrom" className="text-xs sm:text-sm">Date From</Label>
                 <Input
@@ -504,17 +703,36 @@ export default function ReportsPage() {
               <div className="space-y-1.5">
                 <Label htmlFor="reportType" className="text-xs sm:text-sm">Report Type</Label>
                 <Select value={reportType} onValueChange={setReportType}>
-                  <SelectTrigger className="h-9 py-2 px-3.5 text-sm">
+                  <SelectTrigger id="reportType" aria-label="Report Type" className="h-9 py-2 px-3.5 text-sm">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
                     <SelectItem value="all">All Activity</SelectItem>
                     {!isInventoryStaff && <SelectItem value="trainees">Trainees Only</SelectItem>}
+                    {!isInventoryStaff && <SelectItem value="attendance">Attendance Only</SelectItem>}
                     {!isTrainingStaff && <SelectItem value="items">Items Only</SelectItem>}
                     {!isTrainingStaff && <SelectItem value="lendings">Lendings Only</SelectItem>}
                   </SelectContent>
                 </Select>
               </div>
+              {!isInventoryStaff && (
+                <div className="space-y-1.5">
+                  <Label htmlFor="programFilter" className="text-xs sm:text-sm">Program</Label>
+                  <Select value={selectedProgramId} onValueChange={setSelectedProgramId}>
+                    <SelectTrigger id="programFilter" aria-label="Program" className="h-9 py-2 px-3.5 text-sm">
+                      <SelectValue placeholder="All Programs" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="all">All Programs</SelectItem>
+                      {programOptions.map((program) => (
+                        <SelectItem key={program.id} value={program.id}>
+                          {program.name}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              )}
               <div className="flex items-end">
                 <Button onClick={handleApplyFilters} className="report-action-btn w-full h-9 py-2 px-3.5 text-sm">Apply Filters</Button>
               </div>
@@ -558,17 +776,36 @@ export default function ReportsPage() {
                 <div className="space-y-1.5">
                   <Label htmlFor="reportType-mobile" className="text-xs sm:text-sm">Report Type</Label>
                   <Select value={reportType} onValueChange={setReportType}>
-                    <SelectTrigger className="h-9 py-2 px-3.5 text-sm">
+                    <SelectTrigger id="reportType-mobile" aria-label="Report Type" className="h-9 py-2 px-3.5 text-sm">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
                       <SelectItem value="all">All Activity</SelectItem>
                       {!isInventoryStaff && <SelectItem value="trainees">Trainees Only</SelectItem>}
+                      {!isInventoryStaff && <SelectItem value="attendance">Attendance Only</SelectItem>}
                       {!isTrainingStaff && <SelectItem value="items">Items Only</SelectItem>}
                       {!isTrainingStaff && <SelectItem value="lendings">Lendings Only</SelectItem>}
                     </SelectContent>
                   </Select>
                 </div>
+                {!isInventoryStaff && (
+                  <div className="space-y-1.5">
+                    <Label htmlFor="programFilter-mobile" className="text-xs sm:text-sm">Program</Label>
+                    <Select value={selectedProgramId} onValueChange={setSelectedProgramId}>
+                      <SelectTrigger id="programFilter-mobile" aria-label="Program" className="h-9 py-2 px-3.5 text-sm">
+                        <SelectValue placeholder="All Programs" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="all">All Programs</SelectItem>
+                        {programOptions.map((program) => (
+                          <SelectItem key={program.id} value={program.id}>
+                            {program.name}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                )}
                 <Button onClick={handleApplyFilters} className="report-action-btn w-full h-9 py-2 px-3.5 text-sm">Apply Filters</Button>
               </CardContent>
             </CollapsibleContent>
@@ -576,253 +813,290 @@ export default function ReportsPage() {
         </Collapsible>
 
         {/* Summary Stats - Individual Cards */}
-        <div className={`grid gap-4 sm:grid-cols-2 ${isTrainingStaff ? 'lg:grid-cols-2' : isInventoryStaff ? 'lg:grid-cols-3' : 'lg:grid-cols-3'}`}>
-          {isTrainingStaff ? (
-            <>
-              <Card className="report-section-enter">
-                <CardHeader className="pb-2">
-                  <CardDescription className="text-xs sm:text-sm">Total Enrollments</CardDescription>
-                </CardHeader>
-                <CardContent>
-                  {loading ? <Skeleton className="h-8 w-20" /> : <h3 className="text-2xl sm:text-3xl font-bold tabular-nums">{newTrainees}</h3>}
-                </CardContent>
-              </Card>
-              <Card className="report-section-enter">
-                <CardHeader className="pb-2">
-                  <CardDescription className="text-xs sm:text-sm">Programs with Enrollments</CardDescription>
-                </CardHeader>
-                <CardContent>
-                  {loading ? <Skeleton className="h-8 w-20" /> : <h3 className="text-2xl sm:text-3xl font-bold tabular-nums">{programData.filter((p) => p.enrolledCount > 0).length}</h3>}
-                </CardContent>
-              </Card>
-            </>
-          ) : (
-            <>
-              {showLendingKpis && (
-                <>
-                  <Card className="report-section-enter">
-                    <CardHeader className="pb-2">
-                      <CardDescription className="text-xs sm:text-sm">Total Borrowed</CardDescription>
-                    </CardHeader>
-                    <CardContent>
-                      {loading ? <Skeleton className="h-8 w-20" /> : <h3 className="text-2xl sm:text-3xl font-bold tabular-nums">{totalLendings}</h3>}
-                    </CardContent>
-                  </Card>
-                  <Card className="report-section-enter">
-                    <CardHeader className="pb-2">
-                      <CardDescription className="text-xs sm:text-sm">Items Returned</CardDescription>
-                    </CardHeader>
-                    <CardContent>
-                      {loading ? <Skeleton className="h-8 w-20" /> : <h3 className="text-2xl sm:text-3xl font-bold tabular-nums">{itemsReturned}</h3>}
-                    </CardContent>
-                  </Card>
-                  <Card className="report-section-enter">
-                    <CardHeader className="pb-2">
-                      <CardDescription className="text-xs sm:text-sm">Active Borrowings</CardDescription>
-                    </CardHeader>
-                    <CardContent>
-                      {loading ? <Skeleton className="h-8 w-20" /> : <h3 className="text-2xl sm:text-3xl font-bold tabular-nums">{activeLoans}</h3>}
-                    </CardContent>
-                  </Card>
-                </>
-              )}
-              {showTraineeKpis && (
-                <>
-                  <Card className="report-section-enter">
-                    <CardHeader className="pb-2">
-                      <CardDescription className="text-xs sm:text-sm">Total Trainees</CardDescription>
-                    </CardHeader>
-                    <CardContent>
-                      {loading ? <Skeleton className="h-8 w-20" /> : <h3 className="text-2xl sm:text-3xl font-bold tabular-nums">{totalTrainees}</h3>}
-                    </CardContent>
-                  </Card>
-                  <Card className="report-section-enter">
-                    <CardHeader className="pb-2">
-                      <CardDescription className="text-xs sm:text-sm">Total Programs</CardDescription>
-                    </CardHeader>
-                    <CardContent>
-                      {loading ? <Skeleton className="h-8 w-20" /> : <h3 className="text-2xl sm:text-3xl font-bold tabular-nums">{totalPrograms}</h3>}
-                    </CardContent>
-                  </Card>
-                  <Card className="report-section-enter">
-                    <CardHeader className="pb-2">
-                      <CardDescription className="text-xs sm:text-sm">New Trainees</CardDescription>
-                    </CardHeader>
-                    <CardContent>
-                      {loading ? <Skeleton className="h-8 w-20" /> : <h3 className="text-2xl sm:text-3xl font-bold tabular-nums">{newTrainees}</h3>}
-                    </CardContent>
-                  </Card>
-                </>
-              )}
-            </>
-          )}
-        </div>
+        {showSummaryKpiGrid && (
+          <div className={`grid gap-4 sm:grid-cols-2 ${isTrainingStaff ? 'lg:grid-cols-2' : isInventoryStaff ? 'lg:grid-cols-3' : 'lg:grid-cols-3'}`}>
+            {isTrainingStaff ? (
+              <>
+                <Card className="report-section-enter">
+                  <CardHeader className="pb-2">
+                    <CardDescription className="text-xs sm:text-sm">Total Enrollments</CardDescription>
+                  </CardHeader>
+                  <CardContent>
+                    {loading ? <Skeleton className="h-8 w-20" /> : <h3 className="text-2xl sm:text-3xl font-bold tabular-nums">{newTrainees}</h3>}
+                  </CardContent>
+                </Card>
+                <Card className="report-section-enter">
+                  <CardHeader className="pb-2">
+                    <CardDescription className="text-xs sm:text-sm">Programs with Enrollments</CardDescription>
+                  </CardHeader>
+                  <CardContent>
+                    {loading ? <Skeleton className="h-8 w-20" /> : <h3 className="text-2xl sm:text-3xl font-bold tabular-nums">{programData.filter((p) => p.enrolledCount > 0).length}</h3>}
+                  </CardContent>
+                </Card>
+              </>
+            ) : (
+              <>
+                {showLendingKpis && (
+                  <>
+                    <Card className="report-section-enter">
+                      <CardHeader className="pb-2">
+                        <CardDescription className="text-xs sm:text-sm">Total Borrowed</CardDescription>
+                      </CardHeader>
+                      <CardContent>
+                        {loading ? <Skeleton className="h-8 w-20" /> : <h3 className="text-2xl sm:text-3xl font-bold tabular-nums">{totalLendings}</h3>}
+                      </CardContent>
+                    </Card>
+                    <Card className="report-section-enter">
+                      <CardHeader className="pb-2">
+                        <CardDescription className="text-xs sm:text-sm">Items Returned</CardDescription>
+                      </CardHeader>
+                      <CardContent>
+                        {loading ? <Skeleton className="h-8 w-20" /> : <h3 className="text-2xl sm:text-3xl font-bold tabular-nums">{itemsReturned}</h3>}
+                      </CardContent>
+                    </Card>
+                    <Card className="report-section-enter">
+                      <CardHeader className="pb-2">
+                        <CardDescription className="text-xs sm:text-sm">Active Borrowings</CardDescription>
+                      </CardHeader>
+                      <CardContent>
+                        {loading ? <Skeleton className="h-8 w-20" /> : <h3 className="text-2xl sm:text-3xl font-bold tabular-nums">{activeLoans}</h3>}
+                      </CardContent>
+                    </Card>
+                  </>
+                )}
+                {showTraineeKpis && (
+                  <>
+                    <Card className="report-section-enter">
+                      <CardHeader className="pb-2">
+                        <CardDescription className="text-xs sm:text-sm">Total Trainees</CardDescription>
+                      </CardHeader>
+                      <CardContent>
+                        {loading ? <Skeleton className="h-8 w-20" /> : <h3 className="text-2xl sm:text-3xl font-bold tabular-nums">{totalTrainees}</h3>}
+                      </CardContent>
+                    </Card>
+                    <Card className="report-section-enter">
+                      <CardHeader className="pb-2">
+                        <CardDescription className="text-xs sm:text-sm">Total Programs</CardDescription>
+                      </CardHeader>
+                      <CardContent>
+                        {loading ? <Skeleton className="h-8 w-20" /> : <h3 className="text-2xl sm:text-3xl font-bold tabular-nums">{totalPrograms}</h3>}
+                      </CardContent>
+                    </Card>
+                    <Card className="report-section-enter">
+                      <CardHeader className="pb-2">
+                        <CardDescription className="text-xs sm:text-sm">New Trainees</CardDescription>
+                      </CardHeader>
+                      <CardContent>
+                        {loading ? <Skeleton className="h-8 w-20" /> : <h3 className="text-2xl sm:text-3xl font-bold tabular-nums">{newTrainees}</h3>}
+                      </CardContent>
+                    </Card>
+                  </>
+                )}
+              </>
+            )}
+          </div>
+        )}
 
         {/* Charts */}
-        <div className="grid gap-6 grid-cols-1 lg:grid-cols-2">
-          {/* Activity Trend */}
-          {showActivityTrendSection && <Card className="report-section-enter">
-            <CardHeader className="pb-3">
-              <CardTitle className="text-sm sm:text-base">Borrowing Activity Trend</CardTitle>
-              <CardDescription className="text-xs sm:text-sm">Borrowing and returning over time</CardDescription>
-            </CardHeader>
-            <CardContent>
-              <div className="h-64 sm:h-80 md:h-[300px]">
-                {loading ? (
-                  <Skeleton className="h-full w-full rounded-lg" />
-                ) : activityData.length > 0 ? (
-                  <ResponsiveContainer width="100%" height="100%">
-                    <LineChart data={activityData}>
-                      <CartesianGrid strokeDasharray="3 3" />
-                      <XAxis dataKey="date" tick={{ fontSize: 12 }} />
-                      <YAxis tick={{ fontSize: 12 }} />
-                      <Tooltip />
-                      <Legend />
-                      <Line type="monotone" dataKey="borrowed" stroke="#1976D2" strokeWidth={2} name="Borrowed" isAnimationActive={false} />
-                      <Line type="monotone" dataKey="returned" stroke="#43A047" strokeWidth={2} name="Returned" isAnimationActive={false} />
-                    </LineChart>
-                  </ResponsiveContainer>
-                ) : (
-                  <div className="flex items-center justify-center h-full text-muted-foreground">
-                    <p>No activity data available</p>
-                  </div>
-                )}
-              </div>
-            </CardContent>
-          </Card>}
-
-          {/* Category Distribution */}
-          {showCategorySection && <Card className="report-section-enter">
-            <CardHeader className="pb-3">
-              <CardTitle className="text-sm sm:text-base">Items by Category</CardTitle>
-              <CardDescription className="text-xs sm:text-sm">Distribution of item categories</CardDescription>
-            </CardHeader>
-            <CardContent>
-              <div className="h-64 sm:h-80 md:h-[300px]">
-                {loading ? (
-                  <Skeleton className="h-full w-full rounded-lg" />
-                ) : categoryData.length > 0 ? (
-                  <ResponsiveContainer width="100%" height="100%">
-                    <PieChart>
-                      <Pie
-                        data={categoryData}
-                        cx="50%"
-                        cy="50%"
-                        labelLine={false}
-                        label={({ name, percent }) => `${name} ${(percent * 100).toFixed(0)}%`}
-                        outerRadius={80}
-                        fill="#8884d8"
-                        dataKey="value"
-                        isAnimationActive={false}
-                      >
-                        {categoryData.map((_, index: number) => (
-                          <Cell key={`cell-${index}`} fill={COLORS[index % COLORS.length]} />
-                        ))}
-                      </Pie>
-                      <Tooltip />
-                    </PieChart>
-                  </ResponsiveContainer>
-                ) : (
-                  <div className="flex items-center justify-center h-full text-muted-foreground">
-                    <p>No category data available</p>
-                  </div>
-                )}
-              </div>
-            </CardContent>
-          </Card>}
-
-          {/* Program Enrollment */}
-          {showProgramSection && <Card className="lg:col-span-2 report-section-enter">
-            <CardHeader className="gap-3 sm:flex-row sm:items-center sm:justify-between">
-              <div>
-                <CardTitle>Trainees by Program</CardTitle>
-                <CardDescription>Enrolled students in each training program</CardDescription>
-              </div>
-              <Select value={selectedProgram} onValueChange={setSelectedProgram}>
-                <SelectTrigger className="w-full sm:w-64 py-2 px-3.5">
-                  <SelectValue placeholder="Filter by program" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="all">All Programs</SelectItem>
-                  {programData.map((program) => (
-                    <SelectItem key={program.program} value={program.program}>
-                      {program.program}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </CardHeader>
-            <CardContent>
-              <div className="max-h-[300px] space-y-6 overflow-y-auto">
-                {loading ? (
-                  <div className="space-y-3">
-                    <Skeleton className="h-10 w-full" />
-                    <Skeleton className="h-10 w-full" />
-                  </div>
-                ) : filteredProgramData.length > 0 ? (
-                  filteredProgramData.map((program) => (
-                    <div key={program.program} className="space-y-2">
-                      <div className="flex items-center justify-between">
-                        <h4 className="text-sm font-semibold">{program.program}</h4>
-                        <span className="text-xs text-muted-foreground tabular-nums">
-                          {program.trainees ?? program.students?.length ?? 0}
-                          {program.capacity ? `/${program.capacity}` : ''} enrolled
-                          {typeof program.completedCount === 'number' ? ` • ${program.completedCount} completed (${program.completionRate ?? 0}%)` : ''}
-                        </span>
-                      </div>
-                      {Array.isArray(program.students) && program.students.length > 0 ? (
-                        <ul className="grid gap-2 sm:grid-cols-2">
-                          {program.students.map((student: string, studentIndex: number) => (
-                            <li key={`${program.id ?? program.program}-${studentIndex}`} className="rounded-md border px-3.5 py-2 text-sm">
-                              {student}
-                            </li>
-                          ))}
-                        </ul>
-                      ) : (
-                        <p className="text-sm text-muted-foreground">No students enrolled</p>
-                      )}
+        {hasStandardCharts && (
+          <div className="grid gap-6 grid-cols-1 lg:grid-cols-2">
+            {/* Activity Trend */}
+            {showActivityTrendSection && <Card className="report-section-enter">
+              <CardHeader className="pb-3 flex flex-row items-start justify-between gap-3 space-y-0">
+                <div className="space-y-1">
+                  <CardTitle className="text-sm sm:text-base">Borrowing Activity Trend</CardTitle>
+                  <CardDescription className="text-xs sm:text-sm">Borrowing and returning over time</CardDescription>
+                </div>
+                <SectionExportMenu
+                  sectionLabel="Borrowing Activity Trend"
+                  filterSummary={`${dateFrom} to ${dateTo}`}
+                  disabled={loading || activityData.length === 0}
+                  onExport={(format) => handleSectionExport('activity', format)}
+                  onPrint={() => handleSectionPrint('activity')}
+                />
+              </CardHeader>
+              <CardContent>
+                <div className="h-64 sm:h-80 md:h-[300px]">
+                  {loading ? (
+                    <Skeleton className="h-full w-full rounded-lg" />
+                  ) : activityData.length > 0 ? (
+                    <ResponsiveContainer width="100%" height="100%">
+                      <LineChart data={activityData}>
+                        <CartesianGrid strokeDasharray="3 3" />
+                        <XAxis dataKey="date" tick={{ fontSize: 12 }} />
+                        <YAxis tick={{ fontSize: 12 }} />
+                        <Tooltip />
+                        <Legend />
+                        <Line type="monotone" dataKey="borrowed" stroke="#1976D2" strokeWidth={2} name="Borrowed" isAnimationActive={false} />
+                        <Line type="monotone" dataKey="returned" stroke="#43A047" strokeWidth={2} name="Returned" isAnimationActive={false} />
+                      </LineChart>
+                    </ResponsiveContainer>
+                  ) : (
+                    <div className="flex items-center justify-center h-full text-muted-foreground">
+                      <p>No activity data available</p>
                     </div>
-                  ))
-                ) : (
-                  <div className="flex min-h-[180px] items-center justify-center text-muted-foreground">
-                    <p>No program data available</p>
-                  </div>
-                )}
-              </div>
-            </CardContent>
-          </Card>}
+                  )}
+                </div>
+              </CardContent>
+            </Card>}
 
-          {showEmploymentSection && <Card className="lg:col-span-2 report-section-enter">
-            <CardHeader className="gap-3 sm:flex-row sm:items-center sm:justify-between">
-              <div>
-                <CardTitle>Employment Status</CardTitle>
-                <CardDescription>Trainees grouped by current employment status</CardDescription>
-              </div>
-              <div className="grid w-full gap-2 sm:w-auto sm:grid-cols-2">
-                <Select value={employmentProgramFilter} onValueChange={setEmploymentProgramFilter}>
-                  <SelectTrigger className="w-full sm:w-44 py-2 px-3.5">
-                    <SelectValue placeholder="Program" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="all">All Programs</SelectItem>
-                    {employmentProgramOptions.map((program) => (
-                      <SelectItem key={program.id} value={program.id}>{program.program}</SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-                <Select value={traineeStatusFilter} onValueChange={setTraineeStatusFilter}>
-                  <SelectTrigger className="w-full sm:w-40 py-2 px-3.5">
-                    <SelectValue placeholder="Trainee status" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="all">All Trainees</SelectItem>
-                    {traineeStatusOptions.map((status) => (
-                      <SelectItem key={status} value={status}>{status}</SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-            </CardHeader>
+            {/* Category Distribution */}
+            {showCategorySection && <Card className="report-section-enter">
+              <CardHeader className="pb-3 flex flex-row items-start justify-between gap-3 space-y-0">
+                <div className="space-y-1">
+                  <CardTitle className="text-sm sm:text-base">Items by Category</CardTitle>
+                  <CardDescription className="text-xs sm:text-sm">Distribution of item categories</CardDescription>
+                </div>
+                <SectionExportMenu
+                  sectionLabel="Items by Category"
+                  filterSummary={`${categoryData.length} categories`}
+                  disabled={loading || categoryData.length === 0}
+                  onExport={(format) => handleSectionExport('categories', format)}
+                  onPrint={() => handleSectionPrint('categories')}
+                />
+              </CardHeader>
+              <CardContent>
+                <div className="h-64 sm:h-80 md:h-[300px]">
+                  {loading ? (
+                    <Skeleton className="h-full w-full rounded-lg" />
+                  ) : categoryData.length > 0 ? (
+                    <ResponsiveContainer width="100%" height="100%">
+                      <PieChart>
+                        <Pie
+                          data={categoryData}
+                          cx="50%"
+                          cy="50%"
+                          labelLine={false}
+                          label={({ name, percent }) => `${name} ${(percent * 100).toFixed(0)}%`}
+                          outerRadius={80}
+                          fill="#8884d8"
+                          dataKey="value"
+                          isAnimationActive={false}
+                        >
+                          {categoryData.map((_, index: number) => (
+                            <Cell key={`cell-${index}`} fill={COLORS[index % COLORS.length]} />
+                          ))}
+                        </Pie>
+                        <Tooltip />
+                      </PieChart>
+                    </ResponsiveContainer>
+                  ) : (
+                    <div className="flex items-center justify-center h-full text-muted-foreground">
+                      <p>No category data available</p>
+                    </div>
+                  )}
+                </div>
+              </CardContent>
+            </Card>}
+
+            {/* Program Enrollment */}
+            {showProgramSection && <Card className="lg:col-span-2 report-section-enter">
+              <CardHeader className="gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <div className="space-y-1">
+                  <CardTitle>Trainees by Program</CardTitle>
+                  <CardDescription>Enrolled students in each training program</CardDescription>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Select value={selectedProgramId} onValueChange={setSelectedProgramId}>
+                    <SelectTrigger aria-label="Filter trainees by program" className="w-full sm:w-64 py-2 px-3.5">
+                      <SelectValue placeholder="Filter by program" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="all">All Programs</SelectItem>
+                      {programOptions.map((program) => (
+                        <SelectItem key={program.id} value={program.id}>
+                          {program.name}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                  <SectionExportMenu
+                    sectionLabel="Trainees by Program"
+                    filterSummary={selectedProgramName || 'All Programs'}
+                    disabled={loading || filteredProgramData.length === 0}
+                    onExport={(format) => handleSectionExport('programs', format)}
+                    onPrint={() => handleSectionPrint('programs')}
+                  />
+                </div>
+              </CardHeader>
+              <CardContent>
+                <div className="max-h-[300px] space-y-6 overflow-y-auto">
+                  {loading ? (
+                    <div className="space-y-3">
+                      <Skeleton className="h-10 w-full" />
+                      <Skeleton className="h-10 w-full" />
+                    </div>
+                  ) : filteredProgramData.length > 0 ? (
+                    filteredProgramData.map((program) => (
+                      <div key={program.id || program.program} className="space-y-2">
+                        <div className="flex items-center justify-between">
+                          <h4 className="text-sm font-semibold">{program.program}</h4>
+                          <span className="text-xs text-muted-foreground tabular-nums">
+                            {program.trainees ?? program.students?.length ?? 0}
+                            {program.capacity ? `/${program.capacity}` : ''} enrolled
+                            {typeof program.completedCount === 'number' ? ` • ${program.completedCount} completed (${program.completionRate ?? 0}%)` : ''}
+                          </span>
+                        </div>
+                        {Array.isArray(program.students) && program.students.length > 0 ? (
+                          <ul className="grid gap-2 sm:grid-cols-2">
+                            {program.students.map((student: string, studentIndex: number) => (
+                              <li key={`${program.id ?? program.program}-${studentIndex}`} className="rounded-md border px-3.5 py-2 text-sm">
+                                {student}
+                              </li>
+                            ))}
+                          </ul>
+                        ) : (
+                          <p className="text-sm text-muted-foreground">No students enrolled</p>
+                        )}
+                      </div>
+                    ))
+                  ) : (
+                    <div className="flex min-h-[180px] items-center justify-center text-muted-foreground">
+                      <p>No program data available</p>
+                    </div>
+                  )}
+                </div>
+              </CardContent>
+            </Card>}
+
+            {showEmploymentSection && <Card className="lg:col-span-2 report-section-enter">
+              <CardHeader className="gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <div className="space-y-1">
+                  <CardTitle>Employment Status</CardTitle>
+                  <CardDescription>Trainees grouped by current employment status</CardDescription>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Select value={employmentProgramFilter} onValueChange={setEmploymentProgramFilter}>
+                    <SelectTrigger aria-label="Filter employment by program" className="w-full sm:w-44 py-2 px-3.5">
+                      <SelectValue placeholder="Program" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="all">All Programs</SelectItem>
+                      {employmentProgramOptions.map((program) => (
+                        <SelectItem key={program.id} value={program.id}>{program.name}</SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                  <Select value={traineeStatusFilter} onValueChange={setTraineeStatusFilter}>
+                    <SelectTrigger aria-label="Filter employment by trainee status" className="w-full sm:w-40 py-2 px-3.5">
+                      <SelectValue placeholder="Trainee status" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="all">All Trainees</SelectItem>
+                      {traineeStatusOptions.map((status) => (
+                        <SelectItem key={status} value={status}>{status}</SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                  <SectionExportMenu
+                    sectionLabel="Employment Status"
+                    filterSummary={employmentFilterSummary}
+                    disabled={loading || filteredEmploymentRecords.length === 0}
+                    onExport={(format) => handleSectionExport('employment', format)}
+                    onPrint={() => handleSectionPrint('employment')}
+                  />
+                </div>
+              </CardHeader>
             <CardContent>
               <div className="max-h-[300px] overflow-auto">
                 {loading ? (
@@ -855,7 +1129,26 @@ export default function ReportsPage() {
               </div>
             </CardContent>
           </Card>}
-        </div>
+          </div>
+        )}
+
+        {/* Attendance Analytics */}
+        {showAttendanceSection && (
+          <AttendanceReportSection
+            state={attendanceState}
+            onRetry={retryAttendanceReport}
+            programFilterLabel={selectedProgramName}
+            headerActions={
+              <SectionExportMenu
+                sectionLabel="Attendance Analytics"
+                filterSummary={attendanceFilterSummary}
+                disabled={attendanceState.status !== 'success' || !attendanceData}
+                onExport={(format) => handleSectionExport('attendance', format)}
+                onPrint={() => handleSectionPrint('attendance')}
+              />
+            }
+          />
+        )}
       </div>
     </DashboardLayout>
   );

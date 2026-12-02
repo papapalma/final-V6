@@ -11,6 +11,7 @@ export interface ReportFilters {
   module?: string;
   format?: 'json' | 'csv' | 'pdf';
   program_id?: string;
+  session_id?: string;
   employment_status?: string;
   trainee_status?: string;
 }
@@ -61,6 +62,22 @@ export interface TraineeReport {
   }>;
 }
 
+export interface AttendanceTraineeSummary {
+  traineeId: string;
+  traineeName: string;
+  email: string;
+  programId: string;
+  programName: string;
+  expected: number;
+  recorded: number;
+  present: number;
+  late: number;
+  absent: number;
+  excused: number;
+  unrecorded: number;
+  attendanceRate: number;
+}
+
 export interface AttendanceReport {
   filters: {
     startDate?: string;
@@ -78,6 +95,7 @@ export interface AttendanceReport {
     absent: number;
     late: number;
     excused: number;
+    unrecorded: number;
     attendanceRate: number;
     recordCoverageRate: number;
   };
@@ -110,6 +128,7 @@ export interface AttendanceReport {
     excused: number;
     attendanceRate: number;
   }>;
+  byTrainee: AttendanceTraineeSummary[];
   trend: Array<{
     date: string;
     expected: number;
@@ -256,8 +275,10 @@ class ReportService {
     const params: Record<string, string> = {};
     if (filters?.startDate) params.startDate = filters.startDate;
     if (filters?.endDate) params.endDate = filters.endDate;
-    if (filters?.programId) params.program_id = filters.programId;
-    if (filters?.sessionId) params.session_id = filters.sessionId;
+    const programId = filters?.programId ?? filters?.program_id;
+    const sessionId = filters?.sessionId ?? filters?.session_id;
+    if (programId) params.program_id = programId;
+    if (sessionId) params.session_id = sessionId;
 
     const response = await api.get<AttendanceReport>('/reports/attendance', params);
     return response.data;
